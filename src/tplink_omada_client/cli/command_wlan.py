@@ -57,9 +57,10 @@ async def command_wlan_ssids(args) -> int:
         print(f"{'NAME':<24} {'BAND':<14} {'GUEST':<6} {'SECURITY':<9} {'VLAN':<5}")
         print("-" * 70)
         for ssid in ssids:
+            vlan = ssid.vlan_id if ssid.vlan_enabled else "-"
             print(
                 f"{ssid.name:<24} {_band_name(ssid.band):<14} {ssid.guest!s:<6} "
-                f"{ssid.security if ssid.security is not None else '-':<9} {ssid.vlan_enabled!s:<5}"
+                f"{ssid.security if ssid.security is not None else '-':<9} {vlan!s:<5}"
             )
             dump_raw_data(args, ssid)
     return 0
@@ -83,6 +84,7 @@ async def command_ssid_create(args: dict[str, Any]) -> int:
             password=args.get("password"),
             broadcast=not args.get("hidden", False),
             guest=args.get("guest", False),
+            vlan_id=args.get("vlan_id"),
         )
         apply = args.get("apply", False)
         config = get_target_config(get_target_argument(args))
@@ -115,6 +117,8 @@ async def command_ssid_update(args: dict[str, Any]) -> int:
             password=args.get("password"),
             broadcast=broadcast,
             guest=args.get("guest"),
+            vlan_id=args.get("vlan_id"),
+            no_vlan=args.get("no_vlan", False),
         )
         apply = args.get("apply", False)
         config = get_target_config(get_target_argument(args))
@@ -182,10 +186,11 @@ def arg_parser(subparsers: _SubParsersAction) -> None:
     create_p.add_argument("--password", help="WPA2-PSK password (8-63 chars, required unless open)")
     create_p.add_argument("--hidden", action="store_true", help="Do not broadcast the SSID")
     create_p.add_argument("--guest", action="store_true", help="Mark as guest network")
+    create_p.add_argument("--vlan-id", type=int, help="Assign the SSID to a VLAN ID (1-4094)")
     create_p.add_argument("--apply", action="store_true", help="Apply after fresh validation; default is read-only preview")
     create_p.set_defaults(func=command_ssid_create)
 
-    update_p = wlan_sub.add_parser("ssid-update", help="Preview an SSID name/band/password/visibility change")
+    update_p = wlan_sub.add_parser("ssid-update", help="Preview an SSID name/band/password/visibility/VLAN change")
     update_p.add_argument("--group", required=True, help="Exact WLAN group ID or name")
     update_p.add_argument("ssid", help="Exact SSID ID or exact name")
     update_p.add_argument("--name", help="New SSID name")
@@ -197,6 +202,9 @@ def arg_parser(subparsers: _SubParsersAction) -> None:
     guest_grp = update_p.add_mutually_exclusive_group()
     guest_grp.add_argument("--guest", dest="guest", action="store_true", default=None)
     guest_grp.add_argument("--no-guest", dest="guest", action="store_false")
+    vlan_grp = update_p.add_mutually_exclusive_group()
+    vlan_grp.add_argument("--vlan-id", type=int, help="Assign the SSID to a VLAN ID (1-4094)")
+    vlan_grp.add_argument("--no-vlan", dest="no_vlan", action="store_true", help="Remove the SSID VLAN assignment")
     update_p.add_argument("--apply", action="store_true", help="Apply after fresh validation; default is read-only preview")
     update_p.set_defaults(func=command_ssid_update)
 

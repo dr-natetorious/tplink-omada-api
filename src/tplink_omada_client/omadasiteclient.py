@@ -2404,6 +2404,8 @@ class OmadaSiteClient:
         matches = [s for s in ssids if (ssid_id is not None and s.id == ssid_id) or (s.name == settings.name)]
         if len(matches) != 1:
             raise OmadaClientException("SSID create read-back failed; inspect controller state before retrying")
+        if settings.vlan_id is not None and matches[0].vlan_id != settings.vlan_id:
+            raise OmadaClientException("SSID create read-back failed; inspect controller state before retrying")
         try:
             validate_ssid_target(matches[0])
         except ValueError as error:
@@ -2429,6 +2431,10 @@ class OmadaSiteClient:
         if len(matches) != 1:
             raise OmadaClientException("SSID update read-back failed; inspect controller state before retrying")
         if settings.name is not None and matches[0].name != settings.name:
+            raise OmadaClientException("SSID update read-back failed; inspect controller state before retrying")
+        if settings.vlan_id is not None and matches[0].vlan_id != settings.vlan_id:
+            raise OmadaClientException("SSID update read-back failed; inspect controller state before retrying")
+        if settings.no_vlan and matches[0].vlan_enabled:
             raise OmadaClientException("SSID update read-back failed; inspect controller state before retrying")
         try:
             validate_ssid_target(matches[0])

@@ -13,13 +13,13 @@ _COMPUTED_FIELDS = {
 }
 _WRITABLE_FIELDS = {
     "name", "purpose", "application", "vlan", "dhcpL2RelayEnable", "igmpSnoopEnable",
-    "fastLeaveEnable", "mldSnoopEnable", "dhcpGuard", "dhcpv6Guard",
+    "fastLeaveEnable", "mldSnoopEnable", "dhcpGuard", "dhcpv6Guard", "arpDetectionEnable",
 }
 _GUARD_SERVERS = {
     "dhcpGuard": {"dhcpSvr1", "dhcpSvr2"},
     "dhcpv6Guard": {"dhcpv6Svr1", "dhcpv6Svr2"},
 }
-_BOOLEAN_FIELDS = {"dhcpL2RelayEnable", "igmpSnoopEnable", "fastLeaveEnable", "mldSnoopEnable"}
+_BOOLEAN_FIELDS = {"dhcpL2RelayEnable", "igmpSnoopEnable", "fastLeaveEnable", "mldSnoopEnable", "arpDetectionEnable"}
 
 
 def _name(value: str) -> str:

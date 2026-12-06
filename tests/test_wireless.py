@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from tplink_omada_client.omadasiteclient import OmadaSiteClient
-from tplink_omada_client.wireless import OmadaSsid, SsidCreate, SsidUpdate, resolve_ssid_target
+from tplink_omada_client.wireless import OmadaSsid, SsidCreate, SsidUpdate, resolve_ssid_target, validate_ssid_target
 
 
 async def _async_gen(items):
@@ -123,6 +123,12 @@ def test_ssid_create_validation():
         SsidCreate(name="x", security=0, password="secret123")
     with pytest.raises(ValueError, match="security must be"):
         SsidCreate(name="x", security=2, password="secret123")
+    with pytest.raises(ValueError, match="VLAN ID"):
+        SsidCreate(name="x", password="secret123", vlan_id=0)
+    with pytest.raises(ValueError, match="VLAN ID"):
+        SsidCreate(name="x", password="secret123", vlan_id=4095)
+    with pytest.raises(ValueError, match="VLAN ID"):
+        SsidCreate(name="x", password="secret123", vlan_id=True)
 
 
 def test_ssid_create_payload():
@@ -132,6 +138,55 @@ def test_ssid_create_payload():
     assert payload["broadcast"] is False
     assert payload["pskSetting"]["securityKey"] == "secret123"
     assert payload["security"] == 3
+    assert payload["vlanEnable"] is False
+    assert payload["vlanSetting"] == {"mode": 0}
+
+
+def test_ssid_create_payload_with_vlan():
+    """SsidCreate with vlan_id builds the UI-verified custom-VLAN body."""
+    payload = SsidCreate(name="iot", password="secret123", vlan_id=20).payload()
+    assert payload["vlanEnable"] is True
+    assert payload["vlanSetting"] == {"mode": 1, "customConfig": {"customMode": 1, "vlanId": "20"}}
+    assert "vlanId" not in payload
+
+
+def _ssid_vlan_row(**overrides):
+    """Live shape of a VLAN-enabled SSID, as stored by 5.15.20.39."""
+    data = _ssid_row(
+        vlanEnable=True,
+        vlanId=20,
+        currentVlanId=20,
+        vlanSetting={"mode": 1, "customConfig": {"customMode": 1, "vlanId": 20}, "currentVlanId": 20},
+    )
+    data.update(overrides)
+    return data
+
+
+def test_ssid_validator_accepts_vlan_shape():
+    """VLAN-enabled SSIDs pass validation; derived keys never reach the wire."""
+    validate_ssid_target(OmadaSsid(_ssid_vlan_row()))
+    assert OmadaSsid(_ssid_vlan_row()).vlan_id == 20
+    assert OmadaSsid(_ssid_vlan_row()).vlan_enabled is True
+    assert OmadaSsid(_ssid_row()).vlan_id is None
+    payload = SsidUpdate(name="renamed").payload(OmadaSsid(_ssid_vlan_row()))
+    assert "vlanId" not in payload
+    assert "currentVlanId" not in payload
+    assert payload["vlanSetting"]["customConfig"]["vlanId"] == 20
+
+
+def test_ssid_update_vlan_merge_and_clear():
+    """SsidUpdate sets or clears the VLAN assignment over the live shape."""
+    payload = SsidUpdate(vlan_id=30).payload(OmadaSsid(_ssid_row()))
+    assert payload["vlanEnable"] is True
+    assert payload["vlanSetting"] == {"mode": 1, "customConfig": {"customMode": 1, "vlanId": "30"}}
+    cleared = SsidUpdate(no_vlan=True).payload(OmadaSsid(_ssid_vlan_row()))
+    assert cleared["vlanEnable"] is False
+    assert cleared["vlanSetting"] == {"mode": 0}
+    assert "vlanId" not in cleared
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        SsidUpdate(vlan_id=30, no_vlan=True)
+    with pytest.raises(ValueError, match="VLAN ID"):
+        SsidUpdate(vlan_id=5000)
 
 
 def test_ssid_update_validation_and_merge():
@@ -169,6 +224,29 @@ async def test_create_ssid(site_client):
     assert args[0] == "post"
     assert args[1] == "/api/v2/ctrl/sites/site-id/setting/wlans/g1/ssids"
     assert kwargs["json"]["name"] == "iot"
+
+
+@pytest.mark.asyncio
+async def test_update_ssid_vlan_verifies_readback(site_client):
+    """update_ssid PATCHes the VLAN body and verifies the stored VLAN ID."""
+    updated = _ssid_vlan_row(vlanId=30, currentVlanId=30)
+    updated["vlanSetting"] = {"mode": 1, "customConfig": {"customMode": 1, "vlanId": 30}, "currentVlanId": 30}
+    calls = {"n": 0}
+
+    async def fake_iterate(url, params=None):
+        calls["n"] += 1
+        rows = [_ssid_row()] if calls["n"] == 1 else [updated]
+        for item in rows:
+            yield item
+
+    site_client._api.iterate_pages = fake_iterate
+    site_client._api.request = AsyncMock(return_value={})
+    result = await site_client.update_ssid("g1", "s1", SsidUpdate(vlan_id=30), by_id=True)
+    assert result.vlan_id == 30
+    args, kwargs = site_client._api.request.call_args
+    assert args[0] == "patch"
+    assert args[1] == "/api/v2/ctrl/sites/site-id/setting/wlans/g1/ssids/s1"
+    assert kwargs["json"]["vlanSetting"]["customConfig"] == {"customMode": 1, "vlanId": "30"}
 
 
 @pytest.mark.asyncio

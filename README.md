@@ -229,8 +229,10 @@ List WLAN groups and SSIDs, and manage the SSID lifecycle (mutations preview by 
 ```sh
 $ omada wlan groups
 $ omada wlan ssids --group Default
-$ omada wlan ssid-create --group Default --name iot --password 'secret1234' --hidden --apply
+$ omada wlan ssid-create --group Default --name iot --password 'secret1234' --hidden --vlan-id 20 --apply
 $ omada wlan ssid-update --group Default iot --visible --apply
+$ omada wlan ssid-update --group Default iot --vlan-id 30 --apply
+$ omada wlan ssid-update --group Default iot --no-vlan --apply
 $ omada wlan ssid-delete --group Default iot --apply
 $ omada profiles rate-limits
 ```

@@ -82,6 +82,16 @@ def test_update_rejects_unknown_fields(vlan_fixture):
         VlanUpdate(name="renamed").payload(LanNetwork(raw))
 
 
+def test_update_accepts_515_arp_detection_flag(vlan_fixture):
+    """Controllers on 5.15 report arpDetectionEnable; it validates and echoes."""
+    from tplink_omada_client.vlans import VlanUpdate, validate_vlan_target
+
+    raw = vlan_fixture["network"] | {"arpDetectionEnable": False}
+    validate_vlan_target(LanNetwork(raw))
+    payload = VlanUpdate(name="renamed").payload(LanNetwork(raw))
+    assert payload["arpDetectionEnable"] is False
+
+
 @pytest.mark.parametrize("kwargs", [{}, {"name": ""}, {"vlan_id": 4091}, {"vlan_id": True}, {"vlan_id": 1}])
 def test_update_rejects_invalid_changes(kwargs):
     from tplink_omada_client.vlans import VlanUpdate

@@ -74,6 +74,17 @@ class OmadaSsid(OmadaApiData):
         return self._data.get("vlanEnable")
 
     @property
+    def vlan_id(self) -> int | None:
+        """VLAN ID assigned to this SSID, or None when VLAN assignment is off."""
+        value = self._data.get("vlanId")
+        if value is None:
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    @property
     def portal_enabled(self) -> bool | None:
         """Whether portal authentication is enabled for this SSID."""
         return self._data.get("portalEnable")
@@ -90,7 +101,9 @@ class OmadaSsid(OmadaApiData):
 
 
 # Read-shape keys observed on 5.15.20.39; the update payload drops the computed ones.
-_SSID_COMPUTED_FIELDS = {"id", "idInt", "index", "site", "wlanId", "resource"}
+# vlanId/currentVlanId appear on VLAN-enabled SSIDs and are controller-derived:
+# the UI PATCH body carries only vlanSetting, never these keys.
+_SSID_COMPUTED_FIELDS = {"id", "idInt", "index", "site", "wlanId", "resource", "vlanId", "currentVlanId"}
 _SSID_KNOWN_FIELDS = _SSID_COMPUTED_FIELDS | {
     "name",
     "band",
@@ -141,6 +154,17 @@ def _password(value: str) -> str:
     return value
 
 
+def _vlan_id(value: int) -> int:
+    if type(value) is not int or not 1 <= value <= 4094:
+        raise ValueError("SSID VLAN ID must be an integer from 1 to 4094")
+    return value
+
+
+def _vlan_setting(value: int) -> dict:
+    """Return the UI-verified custom-VLAN body (By VLAN ID mode)."""
+    return {"mode": 1, "customConfig": {"customMode": 1, "vlanId": str(value)}}
+
+
 def resolve_ssid_target(target: str, ssids: list[OmadaSsid], *, by_id: bool = False) -> OmadaSsid:
     """Resolve an exact ID/name, or strictly an ID after an earlier selection."""
     matches = [s for s in ssids if s.raw_data.get("id") == target or (not by_id and s.raw_data.get("name") == target)]
@@ -161,7 +185,7 @@ def validate_ssid_target(ssid: OmadaSsid) -> None:
 
 @dataclass(frozen=True)
 class SsidCreate:
-    """Create one SSID; VLAN/portal/schedules stay off (single-purpose create)."""
+    """Create one SSID; portal/schedules stay off (single-purpose create)."""
 
     name: str
     band: int = 3
@@ -169,6 +193,7 @@ class SsidCreate:
     password: str | None = None
     broadcast: bool = True
     guest: bool = False
+    vlan_id: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", _ssid_name(self.name))
@@ -182,6 +207,8 @@ class SsidCreate:
             raise ValueError("Open SSIDs take no password")
         if type(self.broadcast) is not bool or type(self.guest) is not bool:
             raise ValueError("SSID broadcast and guest must be booleans")
+        if self.vlan_id is not None:
+            _vlan_id(self.vlan_id)
 
     def payload(self) -> dict:
         """Return the verified create body (mirrors the read shape)."""
@@ -192,7 +219,7 @@ class SsidCreate:
             "guestNetEnable": self.guest,
             "security": self.security,
             "broadcast": self.broadcast,
-            "vlanEnable": False,
+            "vlanEnable": self.vlan_id is not None,
             "portalEnable": False,
             "accessEnable": False,
             "enable11r": False,
@@ -201,7 +228,7 @@ class SsidCreate:
             "rateLimit": {"downLimitEnable": False, "upLimitEnable": False},
             "ssidRateLimit": {"downLimitEnable": False, "upLimitEnable": False},
             "rateAndBeaconCtrl": {"rate2gCtrlEnable": False, "rate5gCtrlEnable": False},
-            "vlanSetting": {"mode": 0},
+            "vlanSetting": _vlan_setting(self.vlan_id) if self.vlan_id is not None else {"mode": 0},
         }
         if self.security == _SECURITY_WPA2_PSK:
             assert self.password is not None
@@ -216,16 +243,21 @@ class SsidCreate:
 
 @dataclass(frozen=True)
 class SsidUpdate:
-    """Change name, broadcast, guest, band or PSK; security mode changes are rejected."""
+    """Change name, broadcast, guest, band, PSK or VLAN; security mode changes are rejected."""
 
     name: str | None = None
     band: int | None = None
     password: str | None = None
     broadcast: bool | None = None
     guest: bool | None = None
+    vlan_id: int | None = None
+    no_vlan: bool = False
 
     def __post_init__(self) -> None:
-        if all(v is None for v in (self.name, self.band, self.password, self.broadcast, self.guest)):
+        if self.vlan_id is not None and self.no_vlan:
+            raise ValueError("SSID VLAN changes are mutually exclusive")
+        others = (self.name, self.band, self.password, self.broadcast, self.guest)
+        if self.vlan_id is None and not self.no_vlan and all(v is None for v in others):
             raise ValueError("At least one SSID change is required")
         if self.name is not None:
             object.__setattr__(self, "name", _ssid_name(self.name))
@@ -237,6 +269,10 @@ class SsidUpdate:
             raise ValueError("SSID broadcast must be a boolean")
         if self.guest is not None and type(self.guest) is not bool:
             raise ValueError("SSID guest must be a boolean")
+        if self.vlan_id is not None:
+            _vlan_id(self.vlan_id)
+        if type(self.no_vlan) is not bool:
+            raise ValueError("SSID no_vlan must be a boolean")
 
     def payload(self, ssid: OmadaSsid) -> dict:
         """Merge verified changes into a defensive copy of the live shape."""
@@ -256,4 +292,10 @@ class SsidUpdate:
             psk = dict(body.get("pskSetting") or {})
             psk["securityKey"] = self.password
             body["pskSetting"] = psk
+        if self.vlan_id is not None:
+            body["vlanEnable"] = True
+            body["vlanSetting"] = _vlan_setting(self.vlan_id)
+        elif self.no_vlan:
+            body["vlanEnable"] = False
+            body["vlanSetting"] = {"mode": 0}
         return body
