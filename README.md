@@ -17,6 +17,17 @@ Only a subset of the controller's features are supported:
 * Automatic Login/Re-login
 * Basic controller information
 * List sites
+* Site logs (alerts, events, audit entries)
+* Routed-LAN DHCP server settings (DNS, lease, pool)
+* Traffic management reads (bandwidth control, gateway QoS)
+* Client rate-limit configuration
+* WLAN groups, SSIDs and rate-limit profiles
+* Static routes, live routing tables, NAT port forwarding
+* Security reads (ACLs, URL filters, firewall, attack defense, IP-MAC bindings) plus gateway ACL, URL-filter, binding lifecycles and firewall/attack-defense updates
+* Site services (DDNS, mDNS, SNMP, UPnP, SSH, reboot/port schedules, IPTV) plus reboot lifecycle and UPnP/SSH/IPTV updates
+* Authentication reads (portal, 802.1X, MAC auth) and profiles (groups, time ranges, PPSK, RADIUS, LDAP, APN, Bonjour, service types, CLI snippets) plus group and time-range lifecycles
+* Device statistics, site configuration, WAN port roles, rogue APs
+* Hotspot portal usage reads
 * Within site:
     * List Devices (APs, Gateways and Switches)
     * Basic device information
@@ -122,6 +133,16 @@ configured channel or update managed devices. It rejects software controllers an
 updates prohibited by the controller. A successful exit after `--apply` means the
 request was accepted; check the controller's web interface for installation progress.
 
+### Logs
+
+List site alerts, events and audit entries (all three default to the trailing 7 days; times are epoch millis):
+
+```sh
+$ omada logs alerts --unresolved
+$ omada logs events --start-ms 1796000000000 --end-ms 1796619599999
+$ omada logs audit --json
+```
+
 ### DHCP
 
 List, create, modify, and delete DHCP reservations:
@@ -170,6 +191,134 @@ The library provides typed `VlanCreate` and `VlanUpdate` requests in `tplink_oma
 When applying a previously resolved network ID through the library, pass `by_id=True` to `update_vlan` or `delete_vlan` (also supported by their preview helpers). This fails if that ID disappears instead of treating it as another network's name. The CLI automatically uses this strict identity mode after its initial ID/name selection.
 
 On a write timeout/disconnect or read-back failure, inspect the controller before retrying: a write may already have succeeded. There is no automatic write retry or broad cleanup at the lifecycle layer. To reverse an update, explicitly apply the old name/ID; to remove a created test network, preview deletion by its exact ID and explicitly apply it. Do not recreate a deleted network expecting restored IDs or dependencies. Routed LAN, gateway subnet and DHCP mutations remain a separate validation gate.
+
+### LAN DHCP server
+
+Show and change DHCP server settings (DNS, lease, pool) on routed LANs:
+
+```sh
+$ omada lan-dhcp show Default
+$ omada lan-dhcp set Default --dns-mode manual --primary-dns 1.1.1.1 --secondary-dns 1.0.0.1
+```
+
+Like VLAN mutations, `set` **previews by default**; add `--apply` to execute after fresh validation. Only `purpose=interface` networks are accepted, and subnet, VLAN, purpose and gateway are never changed here. LANs with portal/access-control/rate-limit bindings, IPv6 configured, or multiple DHCP pools are rejected. The write body mirrors the installed editor's payload captured on controller **5.15.20.39**.
+
+### Traffic
+
+Show bandwidth-control status and rules, and gateway QoS entries:
+
+```sh
+$ omada traffic bandwidth
+$ omada traffic qos --json
+```
+
+### Client rate limits
+
+Show and change per-client rate limiting (limits are Kbps):
+
+```sh
+$ omada client Nates-iPhone
+$ omada client Nates-iPhone --down-limit 10240 --up-limit 5120
+$ omada client Nates-iPhone --rate-disable
+```
+
+### WLAN
+
+List WLAN groups and SSIDs, and manage the SSID lifecycle (mutations preview by default; add `--apply`):
+
+```sh
+$ omada wlan groups
+$ omada wlan ssids --group Default
+$ omada wlan ssid-create --group Default --name iot --password 'secret1234' --hidden --apply
+$ omada wlan ssid-update --group Default iot --visible --apply
+$ omada wlan ssid-delete --group Default iot --apply
+$ omada profiles rate-limits
+```
+
+### Routing and NAT
+
+List static routes, live routing tables and port-forwarding rules and counters:
+
+```sh
+$ omada routing static
+$ omada routing table --source gateway
+$ omada routing forwards
+$ omada routing forward-status --source user
+```
+
+Mutations preview by default; add `--apply` (WAN port IDs come from `forwards -d`):
+
+```sh
+$ omada routing forward-create --name ssh --external-port 2233 --forward-ip 192.168.0.150 --forward-port 22 --wan-port-ids ID --apply
+$ omada routing route-create --name tun --destinations 10.20.0.0/16 --next-hop 169.254.52.92 --apply
+```
+
+### Security
+
+List ACLs, URL filters and IP-MAC bindings, and show firewall and attack-defense configuration:
+
+```sh
+$ omada security acls --type gateway
+$ omada security url-filters
+$ omada security firewall
+$ omada security attack-defense
+$ omada security ip-mac-bindings
+```
+
+IP-MAC bindings have a full lifecycle, and firewall/attack-defense accept field updates (mutations preview by default; add `--apply`):
+
+```sh
+$ omada security ip-mac-create --ip 192.168.0.150 --mac AA-BB-CC-11-22-33 --interface-type 1 --interface-id ID --apply
+$ omada security firewall-update --set tcpEstablished=7440 --apply
+$ omada security attack-update --set tcpScanReject=true --apply
+$ omada security acl-create --name block-test --policy 0 --protocols 6 --source-type 0 --source-ids NET --destination-type 1 --destination-ids GROUP --apply
+```
+
+### Services
+
+Read site services and manage reboot schedules (mutations preview by default; add `--apply`):
+
+```sh
+$ omada services ddns
+$ omada services snmp
+$ omada services reboot-schedules
+$ omada services reboot-create --name weekly --device-macs AA-BB-CC-11-22-33 --apply
+$ omada services upnp-update --disable --apply
+$ omada services ssh-set --disable --apply
+$ omada services iptv-update --igmp-on --apply
+```
+
+### Authentication and profiles
+
+Read authentication configuration and profile inventories:
+
+```sh
+$ omada auth portals
+$ omada auth dot1x
+$ omada profiles groups
+$ omada profiles time-ranges
+$ omada profiles radius
+```
+
+IP groups and time ranges have full lifecycles (mutations preview by default; add `--apply`):
+
+```sh
+$ omada profiles group-create --name testnet --entries 192.0.2.0/24 --apply
+$ omada profiles time-create --name evening --days mon,tue,wed,thu,fri --start-hour 17 --start-minute 0 --end-hour 22 --end-minute 0 --apply
+```
+
+### Insights
+
+Query device statistics samples (the Grafana feed), site configuration, WAN port roles and rogue APs:
+
+```sh
+$ omada insights stats 90-9A-4A-31-D3-D6 --device-type gateway --attrs cpu,mem,tx,rx --ports 1
+$ omada insights site
+$ omada insights wan-ports
+$ omada insights rogue-aps
+$ omada hotspot clients
+$ omada hotspot dashboard
+```
 
 To see a list of all the available commands, run:
 

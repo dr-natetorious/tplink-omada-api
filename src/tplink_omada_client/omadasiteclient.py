@@ -1,10 +1,13 @@
 """Client for Omada Site requests."""
 
+import json
+import time
 from collections.abc import AsyncIterable
 from dataclasses import dataclass
 
 from awesomeversion import AwesomeVersion
 
+from .auth import DOT1X_BOOL_FIELDS, DOT1X_INT_FIELDS, OmadaDot1xConfig, OmadaMacAuthConfig, OmadaPortal
 from .clients import (
     OmadaClientDetails,
     OmadaConnectedClient,
@@ -43,11 +46,80 @@ from .devices import (
     OmadaSwitchPortDetails,
 )
 from .exceptions import ConnectionFailed, InvalidDevice, OmadaClientException
-from .networks import DhcpReservation, LanNetwork
+from .hotspot import OmadaHotspotClient, OmadaHotspotDashboard
+from .insights import OmadaRogueAp, OmadaSiteConfig, OmadaStatPoint, OmadaWanPort
+from .landhcp import LanDhcpSettings, resolve_lan_target, validate_lan_dhcp_target
+from .logs import OmadaAlert, OmadaAuditLog, OmadaEvent
+from .networks import DhcpReservation, EapAcl, GatewayAcl, GroupProfile, IpMacBinding, LanNetwork, SwitchAcl
 from .omadaapiconnection import OmadaApiConnection
+from .profiles import (
+    GroupCreate,
+    GroupUpdate,
+    OmadaApnProfile,
+    OmadaBonjourService,
+    OmadaCliConfig,
+    OmadaLdapProfile,
+    OmadaPpskProfile,
+    OmadaRadiusProfile,
+    OmadaRateLimitProfile,
+    OmadaServiceType,
+    OmadaTimeRange,
+    TimeRangeCreate,
+    TimeRangeUpdate,
+    resolve_profile_target,
+)
+from .routing import (
+    OmadaPortForwarding,
+    OmadaPortForwardingStatus,
+    OmadaRouteEntry,
+    OmadaStaticRoute,
+    PortForwardingCreate,
+    PortForwardingUpdate,
+    StaticRouteCreate,
+    StaticRouteUpdate,
+    resolve_forwarding_target,
+    resolve_static_route_target,
+)
+from .security import (
+    ATTACK_DEFENSE_FIELDS,
+    FIREWALL_BOOL_FIELDS,
+    FIREWALL_INT_FIELDS,
+    FIREWALL_TIMEOUT_MAX,
+    FIREWALL_TIMEOUT_MIN,
+    GatewayAclCreate,
+    GatewayAclUpdate,
+    IpMacBindingCreate,
+    IpMacBindingUpdate,
+    OmadaAttackDefense,
+    OmadaFirewall,
+    OmadaIpMacBindingConfig,
+    OmadaUrlFilter,
+    UrlFilterCreate,
+    UrlFilterUpdate,
+    resolve_acl_target,
+    resolve_binding_target,
+    resolve_urlfilter_target,
+)
+from .services import (
+    IptvUpdate,
+    OmadaDdnsEntry,
+    OmadaIptvConfig,
+    OmadaMdnsRule,
+    OmadaPortSchedule,
+    OmadaRebootSchedule,
+    OmadaSnmpConfig,
+    OmadaSshConfig,
+    OmadaUpnpConfig,
+    RebootScheduleCreate,
+    RebootScheduleUpdate,
+    UpnpUpdate,
+    resolve_reboot_target,
+)
 from .topology import OmadaTopology
+from .traffic import OmadaBandwidthRule, OmadaBandwidthStatus, OmadaGatewayQosEntry
 from .vlans import VlanCreate, VlanUpdate, resolve_vlan_target, validate_vlan_conflicts, validate_vlan_target
 from .vpn import _VPN_LIST_ENDPOINTS, OmadaVpnCategory, OmadaVpnPolicy
+from .wireless import OmadaSsid, OmadaWlanGroup, SsidCreate, SsidUpdate, resolve_ssid_target, validate_ssid_target
 
 
 @dataclass
@@ -150,6 +222,25 @@ class OmadaClientFixedAddress:
 
 
 @dataclass
+class OmadaClientRateLimit:
+    """
+    Rate limit settings that can be applied to a client.
+
+    Specify the values you want to modify. The remaining values will be unaffected.
+    Limits are controller-native values (Kbps per the installed editor); unit flags
+    are 0 (Kbps) or 1 (Mbps) display selectors.
+    """
+
+    enabled: bool | None = None
+    down_enabled: bool | None = None
+    down_limit: int | None = None
+    down_unit: int | None = None
+    up_enabled: bool | None = None
+    up_limit: int | None = None
+    up_unit: int | None = None
+
+
+@dataclass
 class OmadaClientSettings:
     """
     Settings that can be applied to a client
@@ -158,6 +249,7 @@ class OmadaClientSettings:
     name: str | None = None
     lock_to_aps: list[str] | None = None
     fixed_address: OmadaClientFixedAddress | None = None
+    rate_limit: OmadaClientRateLimit | None = None
 
 
 class OmadaSiteClient:
@@ -229,6 +321,8 @@ class OmadaSiteClient:
                 }
             else:
                 payload["ipSetting"] = {"useFixedAddr": False}
+        if settings.rate_limit:
+            payload["rateLimit"] = await self._merge_rate_limit(mac, settings.rate_limit)
         if not payload:
             return await self.get_client(mac_or_client)
 
@@ -237,6 +331,38 @@ class OmadaSiteClient:
             return OmadaWirelessClientDetails(result)
         else:
             return OmadaWiredClientDetails(result)
+
+    async def _merge_rate_limit(self, mac: str, settings: OmadaClientRateLimit) -> dict:
+        """Merge requested rate-limit values over the client's current settings."""
+        current = await self.get_client(mac)
+        merged = dict(current.raw_data.get("rateLimit") or {})
+        if settings.enabled is not None:
+            merged["enable"] = settings.enabled
+        if settings.down_enabled is not None:
+            merged["downEnable"] = settings.down_enabled
+        if settings.down_limit is not None:
+            merged["downLimit"] = self._validate_rate_limit(settings.down_limit, "downstream")
+        if settings.down_unit is not None:
+            merged["downUnit"] = self._validate_rate_unit(settings.down_unit, "downstream")
+        if settings.up_enabled is not None:
+            merged["upEnable"] = settings.up_enabled
+        if settings.up_limit is not None:
+            merged["upLimit"] = self._validate_rate_limit(settings.up_limit, "upstream")
+        if settings.up_unit is not None:
+            merged["upUnit"] = self._validate_rate_unit(settings.up_unit, "upstream")
+        return merged
+
+    @staticmethod
+    def _validate_rate_limit(value: int, direction: str) -> int:
+        if type(value) is not int or value < 0:
+            raise ValueError(f"Invalid {direction} rate limit: expected a non-negative integer")
+        return value
+
+    @staticmethod
+    def _validate_rate_unit(value: int, direction: str) -> int:
+        if value not in (0, 1):
+            raise ValueError(f"Invalid {direction} rate unit: expected 0 (Kbps) or 1 (Mbps)")
+        return value
 
     async def get_connected_clients(self) -> AsyncIterable[OmadaConnectedClient]:
         """Get the clients connected to the site network."""
@@ -869,8 +995,14 @@ class OmadaSiteClient:
         await self._api.request("patch", url, json={"status": enabled})
 
     async def _dhcp_url(self) -> str:
-        """Return the DHCP API URL for the current controller version."""
-        return self._api.format_openapi_url("setting/service/dhcp", site=self._site_id)
+        """Return the DHCP API URL for the current controller version.
+
+        Pre-6.2 controllers reject the OpenAPI path with 401 and serve the
+        same resource under the legacy path instead.
+        """
+        if (await self._api.get_controller_version()) >= AwesomeVersion("6.2.0.0"):
+            return self._api.format_openapi_url("setting/service/dhcp", site=self._site_id)
+        return self._api.format_url("setting/service/dhcp", self._site_id)
 
     async def get_lan_networks(self) -> list[LanNetwork]:
         """Get all LAN networks for this site."""
@@ -883,9 +1015,7 @@ class OmadaSiteClient:
         validate_vlan_conflicts(payload, await self.get_lan_networks())
         return payload
 
-    async def preview_vlan_update(
-        self, target: str, settings: VlanUpdate, *, by_id: bool = False
-    ) -> tuple[LanNetwork, dict]:
+    async def preview_vlan_update(self, target: str, settings: VlanUpdate, *, by_id: bool = False) -> tuple[LanNetwork, dict]:
         """Resolve a unique target (strict ID when by_id=True) without writing."""
         networks = await self.get_lan_networks()
         network = resolve_vlan_target(target, networks, by_id=by_id)
@@ -931,8 +1061,7 @@ class OmadaSiteClient:
                 await self._api.request(method, url, json=payload)
         except (ConnectionFailed, TimeoutError) as error:
             raise OmadaClientException(
-                f"VLAN {operation} response lost; write may have succeeded; "
-                "inspect controller state before retrying"
+                f"VLAN {operation} response lost; write may have succeeded; inspect controller state before retrying"
             ) from error
 
     async def _get_vlan_readback(self, operation: str) -> list[LanNetwork]:
@@ -941,13 +1070,10 @@ class OmadaSiteClient:
             return await self.get_lan_networks()
         except (OmadaClientException, TimeoutError) as error:
             raise OmadaClientException(
-                f"VLAN {operation} read-back failed; write may have succeeded; "
-                "inspect controller state before retrying"
+                f"VLAN {operation} read-back failed; write may have succeeded; inspect controller state before retrying"
             ) from error
 
-    def _verify_vlan_readback(
-        self, matches: list[LanNetwork], payload: dict, operation: str, networks: list[LanNetwork]
-    ) -> LanNetwork:
+    def _verify_vlan_readback(self, matches: list[LanNetwork], payload: dict, operation: str, networks: list[LanNetwork]) -> LanNetwork:
         if len(matches) != 1 or not self._vlan_payload_matches(matches[0].raw_data, payload):
             raise OmadaClientException(f"VLAN {operation} read-back failed; inspect controller state before retrying")
         try:
@@ -980,8 +1106,7 @@ class OmadaSiteClient:
         network = await self.preview_vlan_delete(target, by_id=by_id)
         await self._write_vlan("delete", "delete", self._api.format_url(f"setting/lan/networks/{network.id}", self._site_id))
         if any(
-            not isinstance(n.raw_data.get("id"), str) or not n.id or n.id == network.id
-            for n in await self._get_vlan_readback("delete")
+            not isinstance(n.raw_data.get("id"), str) or not n.id or n.id == network.id for n in await self._get_vlan_readback("delete")
         ):
             raise OmadaClientException("VLAN delete read-back failed; inspect controller state before retrying")
 
@@ -1013,7 +1138,14 @@ class OmadaSiteClient:
             await self._dhcp_url(),
             json=body,
         )
-        return DhcpReservation(result)
+        if isinstance(result, dict):
+            return DhcpReservation(result)
+        # Pre-6.2 controllers acknowledge creates with the new reservation ID; read it back.
+        want = mac.upper().replace(":", "-")
+        for reservation in await self.get_dhcp_reservations():
+            if reservation.mac.upper().replace(":", "-") == want:
+                return reservation
+        raise OmadaClientException("DHCP reservation create succeeded but the entry was not found on read-back")
 
     async def update_dhcp_reservation(
         self,
@@ -1030,12 +1162,37 @@ class OmadaSiteClient:
             body["description"] = description
         if enabled is not None:
             body["status"] = enabled
-        result = await self._api.request(
-            "patch",
-            (await self._dhcp_url()) + "/" + mac.lower(),
-            json=body,
+        if (await self._api.get_controller_version()) >= AwesomeVersion("6.2.0.0"):
+            result = await self._api.request(
+                "patch",
+                (await self._dhcp_url()) + "/" + mac.lower(),
+                json=body,
+            )
+            return DhcpReservation(result)
+        # Pre-6.2: PUT with a full body (partial PATCH is rejected), then read
+        # back, since the ACK carries no object.
+        want = mac.upper().replace(":", "-")
+        current = next(
+            (r for r in await self.get_dhcp_reservations() if r.mac.upper().replace(":", "-") == want),
+            None,
         )
-        return DhcpReservation(result)
+        if current is None:
+            raise OmadaClientException(f"DHCP reservation for MAC {mac} not found")
+        full: dict[str, object] = {"mac": current.mac, "ip": current.ip, "status": current.status}
+        if current.net_id is not None:
+            full["netId"] = current.net_id
+        if current.description is not None:
+            full["description"] = current.description
+        full.update(body)
+        await self._api.request(
+            "put",
+            (await self._dhcp_url()) + "/" + mac.lower(),
+            json=full,
+        )
+        for reservation in await self.get_dhcp_reservations():
+            if reservation.mac.upper().replace(":", "-") == want:
+                return reservation
+        raise OmadaClientException("DHCP reservation update succeeded but the entry was not found on read-back")
 
     async def delete_dhcp_reservation(self, mac: str) -> None:
         """Delete an existing DHCP reservation identified by MAC."""
@@ -1043,3 +1200,1299 @@ class OmadaSiteClient:
             "delete",
             (await self._dhcp_url()) + "/" + mac.lower(),
         )
+
+    async def preview_lan_dhcp(self, target: str, settings: LanDhcpSettings, *, by_id: bool = False) -> tuple[LanNetwork, dict]:
+        """Resolve a unique routed LAN (strict ID when by_id=True) and build its DHCP payload without writing."""
+        networks = await self.get_lan_networks()
+        network = resolve_lan_target(target, networks, by_id=by_id)
+        return network, settings.payload(network)
+
+    async def update_lan_dhcp(self, target: str, settings: LanDhcpSettings, *, by_id: bool = False) -> LanNetwork:
+        """Update DHCP server settings on a routed LAN; use by_id=True for an already-resolved ID."""
+        network, payload = await self.preview_lan_dhcp(target, settings, by_id=by_id)
+        if settings.applied(network):
+            return network
+        try:
+            await self._api.request(
+                "patch",
+                self._api.format_url(f"setting/lan/networks/{network.id}", self._site_id),
+                json=payload,
+            )
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "LAN DHCP update response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            networks = await self.get_lan_networks()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "LAN DHCP update read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        matches = [n for n in networks if n.raw_data.get("id") == network.id]
+        if len(matches) != 1 or not settings.applied(matches[0]):
+            raise OmadaClientException("LAN DHCP update read-back failed; inspect controller state before retrying")
+        try:
+            validate_lan_dhcp_target(matches[0])
+        except ValueError as error:
+            raise OmadaClientException("LAN DHCP update read-back metadata failed validation; inspect controller state") from error
+        return matches[0]
+
+    async def _get_bandwidth_controls(self) -> dict:
+        """Fetch the raw bandwidth-control document (global switch plus rule table)."""
+        return await self._api.request("get", self._api.format_url("setting/transmission/bandwidthControls", self._site_id))
+
+    async def get_bandwidth_status(self) -> OmadaBandwidthStatus:
+        """Get the site-wide bandwidth-control switch and threshold state."""
+        return OmadaBandwidthStatus((await self._get_bandwidth_controls()).get("bandwidthControl", {}))
+
+    async def get_bandwidth_rules(self) -> list[OmadaBandwidthRule]:
+        """Get all bandwidth-control rules for this site."""
+        table = (await self._get_bandwidth_controls()).get("table", {})
+        return [OmadaBandwidthRule(d) for d in table.get("data", [])]
+
+    async def get_gateway_qos_entries(self) -> list[OmadaGatewayQosEntry]:
+        """Get all gateway QoS WAN entries for this site."""
+        url = self._api.format_url("setting/qos/gateway/bwc", self._site_id)
+        return [OmadaGatewayQosEntry(d) async for d in self._api.iterate_pages(url)]
+
+    async def get_wlan_groups(self) -> list[OmadaWlanGroup]:
+        """Get all WLAN groups for this site."""
+        result = await self._api.request("get", self._api.format_url("setting/wlans", self._site_id))
+        return [OmadaWlanGroup(d) for d in result.get("data", [])]
+
+    async def get_ssids(self, wlan_id: str) -> list[OmadaSsid]:
+        """Get all SSIDs in one WLAN group."""
+        url = self._api.format_url(f"setting/wlans/{wlan_id}/ssids", self._site_id)
+        return [OmadaSsid(d) async for d in self._api.iterate_pages(url)]
+
+    async def get_all_ssids(self) -> list[OmadaSsid]:
+        """Get every SSID across all WLAN groups in this site."""
+        ssids: list[OmadaSsid] = []
+        for group in await self.get_wlan_groups():
+            ssids.extend(await self.get_ssids(group.id))
+        return ssids
+
+    async def get_rate_limit_profiles(self) -> list[OmadaRateLimitProfile]:
+        """Get all rate-limit profiles for this site."""
+        result = await self._api.request("get", self._api.format_url("setting/profiles/rateLimits", self._site_id))
+        if isinstance(result, dict):
+            result = result.get("data", [])
+        return [OmadaRateLimitProfile(d) for d in result]
+
+    async def get_portals(self) -> list[OmadaPortal]:
+        """Get all captive portals for this site."""
+        result = await self._api.request("get", self._api.format_url("setting/portals", self._site_id))
+        if isinstance(result, dict):
+            result = result.get("data", [])
+        return [OmadaPortal(d) for d in result]
+
+    async def get_dot1x_config(self) -> OmadaDot1xConfig:
+        """Get site 802.1X authentication configuration."""
+        result = await self._api.request("get", self._api.format_url("setting/dot1x", self._site_id))
+        return OmadaDot1xConfig(result)
+
+    async def get_mac_auth_config(self) -> OmadaMacAuthConfig:
+        """Get site MAC-based authentication configuration."""
+        result = await self._api.request("get", self._api.format_url("setting/macAuth", self._site_id))
+        return OmadaMacAuthConfig(result)
+
+    async def preview_dot1x_update(self, changes: dict[str, object]) -> tuple[OmadaDot1xConfig, dict]:
+        """Validate 802.1X changes and build the merged body without writing."""
+        unknown = changes.keys() - DOT1X_BOOL_FIELDS - DOT1X_INT_FIELDS
+        if unknown:
+            raise ValueError(f"Unsupported 802.1X fields: {', '.join(sorted(unknown))}")
+        for key, value in changes.items():
+            if key in DOT1X_BOOL_FIELDS:
+                if type(value) is not bool:
+                    raise ValueError(f"Invalid {key}: expected a boolean")
+            elif type(value) is not int:
+                raise ValueError(f"Invalid {key}: expected an integer")
+        current = await self.get_dot1x_config()
+        body = dict(current.raw_data)
+        body.update(changes)
+        return current, body
+
+    async def update_dot1x(self, changes: dict[str, object]) -> OmadaDot1xConfig:
+        """Apply 802.1X changes and verify them by re-reading."""
+        if not changes:
+            raise ValueError("At least one 802.1X change is required")
+        _, payload = await self.preview_dot1x_update(changes)
+        try:
+            await self._api.request("patch", self._api.format_url("setting/dot1x", self._site_id), json=payload)
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "802.1X update response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            updated = await self.get_dot1x_config()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "802.1X update read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        if any(updated.raw_data.get(k) != v for k, v in changes.items()):
+            raise OmadaClientException("802.1X update read-back failed; inspect controller state before retrying")
+        return updated
+
+    async def set_mac_auth_enabled(self, enabled: bool) -> OmadaMacAuthConfig:
+        """Enable or disable MAC authentication and verify by re-reading."""
+        if type(enabled) is not bool:
+            raise ValueError("MAC authentication enabled must be a boolean")
+        body = dict((await self.get_mac_auth_config()).raw_data)
+        body["enable"] = enabled
+        try:
+            await self._api.request("patch", self._api.format_url("setting/macAuth", self._site_id), json=body)
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "MAC-auth update response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            updated = await self.get_mac_auth_config()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "MAC-auth update read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        if updated.enabled != enabled:
+            raise OmadaClientException("MAC-auth update read-back failed; inspect controller state before retrying")
+        return updated
+
+    async def preview_portal_update(self, portal_id: str, changes: dict[str, object]) -> tuple[OmadaPortal, dict]:
+        """Validate portal enable/name changes and build the merged body without writing."""
+        unknown = set(changes) - {"enable", "name"}
+        if unknown:
+            raise ValueError(f"Unsupported portal fields: {', '.join(sorted(unknown))} (only enable and name)")
+        if "enable" in changes and type(changes["enable"]) is not bool:
+            raise ValueError("Portal enable must be a boolean")
+        portals = await self.get_portals()
+        matches = [p for p in portals if p.id == portal_id]
+        if len(matches) != 1:
+            raise ValueError("Portal ID is missing or ambiguous")
+        body = dict(matches[0].raw_data)
+        body.update(changes)
+        return matches[0], body
+
+    async def update_portal(self, portal_id: str, changes: dict[str, object]) -> OmadaPortal:
+        """Apply portal enable/name changes and verify them by re-reading."""
+        if not changes:
+            raise ValueError("At least one portal change is required")
+        _, payload = await self.preview_portal_update(portal_id, changes)
+        try:
+            await self._api.request("patch", self._api.format_url(f"setting/portals/{portal_id}", self._site_id), json=payload)
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "Portal update response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            portals = await self.get_portals()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "Portal update read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        matches = [p for p in portals if p.id == portal_id]
+        if len(matches) != 1:
+            raise OmadaClientException("Portal update read-back failed; inspect controller state before retrying")
+        if any(matches[0].raw_data.get(k) != v for k, v in changes.items()):
+            raise OmadaClientException("Portal update read-back failed; inspect controller state before retrying")
+        return matches[0]
+
+    async def get_groups(self, group_type: int | None = None) -> list[GroupProfile]:
+        """Get group profiles, optionally filtered by numeric group type."""
+        path = "setting/profiles/groups" if group_type is None else f"setting/profiles/groups/{group_type}"
+        result = await self._api.request("get", self._api.format_url(path, self._site_id))
+        if isinstance(result, dict):
+            result = result.get("data", [])
+        return [GroupProfile(d) for d in result]
+
+    async def get_time_ranges(self) -> list[OmadaTimeRange]:
+        """Get all time-range profiles for this site."""
+        result = await self._api.request("get", self._api.format_url("setting/profiles/timeranges", self._site_id))
+        if isinstance(result, dict):
+            result = result.get("data", [])
+        return [OmadaTimeRange(d) for d in result]
+
+    async def get_ppsk_profiles(self) -> list[OmadaPpskProfile]:
+        """Get all PPSK profiles for this site."""
+        result = await self._api.request("get", self._api.format_url("setting/profiles/ppsk", self._site_id))
+        if isinstance(result, dict):
+            result = result.get("data", [])
+        return [OmadaPpskProfile(d) for d in result]
+
+    async def get_radius_profiles(self) -> list[OmadaRadiusProfile]:
+        """Get all RADIUS profiles for this site."""
+        result = await self._api.request("get", self._api.format_url("setting/radiusProfiles", self._site_id))
+        if isinstance(result, dict):
+            result = result.get("data", [])
+        return [OmadaRadiusProfile(d) for d in result]
+
+    async def get_ldap_profiles(self) -> list[OmadaLdapProfile]:
+        """Get all LDAP profiles for this site."""
+        result = await self._api.request("get", self._api.format_url("setting/profiles/ldap", self._site_id))
+        if isinstance(result, dict):
+            result = result.get("data", [])
+        return [OmadaLdapProfile(d) for d in result]
+
+    async def get_apn_profiles(self) -> list[OmadaApnProfile]:
+        """Get all APN profiles for this site."""
+        result = await self._api.request("get", self._api.format_url("setting/profiles/apns", self._site_id))
+        if isinstance(result, dict):
+            result = result.get("data", [])
+        return [OmadaApnProfile(d) for d in result]
+
+    async def get_bonjour_services(self) -> list[OmadaBonjourService]:
+        """Get all Bonjour service definitions for this site."""
+        result = await self._api.request("get", self._api.format_url("setting/profiles/mdns", self._site_id))
+        if isinstance(result, dict):
+            result = result.get("data", [])
+        return [OmadaBonjourService(d) for d in result]
+
+    async def get_service_types(self) -> list[OmadaServiceType]:
+        """Get all gateway QoS service-type definitions for this site."""
+        url = self._api.format_url("setting/profiles/service-type", self._site_id)
+        return [OmadaServiceType(d) async for d in self._api.iterate_pages(url)]
+
+    async def get_cli_configs(self, cli_type: int = 0, device_type: str = "switch") -> list[OmadaCliConfig]:
+        """Get CLI configuration snippets (cli_type 0: site, 1: device)."""
+        if cli_type not in (0, 1):
+            raise ValueError("CLI type must be 0 (site) or 1 (device)")
+        if device_type not in ("switch", "gateway", "ap"):
+            raise ValueError("Device type must be 'switch', 'gateway' or 'ap'")
+        url = self._api.format_url(f"setting/cli/configs/cli-type/{cli_type}/device-type/{device_type}", self._site_id)
+        return [OmadaCliConfig(d) async for d in self._api.iterate_pages(url)]
+
+    async def preview_group_create(self, settings: GroupCreate) -> dict:
+        """Validate an IP-group create and return its payload without writing."""
+        names = {g.name for g in await self.get_groups()}
+        if settings.name in names:
+            raise ValueError("Group name already exists")
+        return settings.payload()
+
+    async def create_group(self, settings: GroupCreate) -> GroupProfile:
+        """Create one IP group and verify it by re-listing."""
+        payload = await self.preview_group_create(settings)
+        try:
+            await self._api.request("post", self._api.format_url("setting/profiles/groups", self._site_id), json=payload)
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "Group create response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            groups = await self.get_groups()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "Group create read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        matches = [g for g in groups if g.name == settings.name]
+        if len(matches) != 1:
+            raise OmadaClientException("Group create read-back failed; inspect controller state before retrying")
+        return matches[0]
+
+    async def preview_group_update(self, target: str, settings: GroupUpdate, *, by_id: bool = False) -> tuple[GroupProfile, dict]:
+        """Resolve a unique group (strict ID when by_id=True) and build its payload without writing."""
+        groups = await self.get_groups()
+        group = resolve_profile_target(target, groups, by_id=by_id)
+        if settings.name is not None and any(g.name == settings.name and g.id != group.id for g in groups):
+            raise ValueError("Group name already exists")
+        return group, settings.payload(group)
+
+    async def update_group(self, target: str, settings: GroupUpdate, *, by_id: bool = False) -> GroupProfile:
+        """Update one IP group and verify it by re-listing."""
+        group, payload = await self.preview_group_update(target, settings, by_id=by_id)
+        try:
+            await self._api.request(
+                "patch", self._api.format_url(f"setting/profiles/groups/{group.type}/{group.id}", self._site_id), json=payload
+            )
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "Group update response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            groups = await self.get_groups()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "Group update read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        matches = [g for g in groups if g.id == group.id]
+        if len(matches) != 1:
+            raise OmadaClientException("Group update read-back failed; inspect controller state before retrying")
+        return matches[0]
+
+    async def delete_group(self, target: str, *, by_id: bool = False) -> None:
+        """Delete one group and verify absence."""
+        group = resolve_profile_target(target, await self.get_groups(), by_id=by_id)
+        try:
+            await self._api.request("delete", self._api.format_url(f"setting/profiles/groups/{group.type}/{group.id}", self._site_id))
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "Group delete response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            groups = await self.get_groups()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "Group delete read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        if any(g.id == group.id for g in groups):
+            raise OmadaClientException("Group delete read-back failed; inspect controller state before retrying")
+
+    async def preview_time_range_create(self, settings: TimeRangeCreate) -> dict:
+        """Validate a time-range create and return its payload without writing."""
+        names = {t.name for t in await self.get_time_ranges()}
+        if settings.name in names:
+            raise ValueError("Time-range name already exists")
+        return settings.payload()
+
+    async def create_time_range(self, settings: TimeRangeCreate) -> OmadaTimeRange:
+        """Create one time range and verify it by re-listing."""
+        payload = await self.preview_time_range_create(settings)
+        try:
+            await self._api.request("post", self._api.format_url("setting/profiles/timeranges", self._site_id), json=payload)
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "Time-range create response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            ranges = await self.get_time_ranges()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "Time-range create read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        matches = [t for t in ranges if t.name == settings.name]
+        if len(matches) != 1:
+            raise OmadaClientException("Time-range create read-back failed; inspect controller state before retrying")
+        return matches[0]
+
+    async def preview_time_range_update(
+        self, target: str, settings: TimeRangeUpdate, *, by_id: bool = False
+    ) -> tuple[OmadaTimeRange, dict]:
+        """Resolve a unique time range (strict ID when by_id=True) and build its payload without writing."""
+        ranges = await self.get_time_ranges()
+        time_range = resolve_profile_target(target, ranges, by_id=by_id)
+        if settings.name is not None and any(t.name == settings.name and t.id != time_range.id for t in ranges):
+            raise ValueError("Time-range name already exists")
+        return time_range, settings.payload(time_range)
+
+    async def update_time_range(self, target: str, settings: TimeRangeUpdate, *, by_id: bool = False) -> OmadaTimeRange:
+        """Update one time range and verify it by re-listing."""
+        time_range, payload = await self.preview_time_range_update(target, settings, by_id=by_id)
+        try:
+            await self._api.request(
+                "patch", self._api.format_url(f"setting/profiles/timeranges/{time_range.id}", self._site_id), json=payload
+            )
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "Time-range update response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            ranges = await self.get_time_ranges()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "Time-range update read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        matches = [t for t in ranges if t.id == time_range.id]
+        if len(matches) != 1:
+            raise OmadaClientException("Time-range update read-back failed; inspect controller state before retrying")
+        return matches[0]
+
+    async def delete_time_range(self, target: str, *, by_id: bool = False) -> None:
+        """Delete one time range and verify absence."""
+        time_range = resolve_profile_target(target, await self.get_time_ranges(), by_id=by_id)
+        try:
+            await self._api.request("delete", self._api.format_url(f"setting/profiles/timeranges/{time_range.id}", self._site_id))
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "Time-range delete response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            ranges = await self.get_time_ranges()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "Time-range delete read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        if any(t.id == time_range.id for t in ranges):
+            raise OmadaClientException("Time-range delete read-back failed; inspect controller state before retrying")
+
+    async def get_device_stats(
+        self,
+        mac: str,
+        device_type: str,
+        granularity: str = "hourly",
+        start: int | None = None,
+        end: int | None = None,
+        attrs: list[str] | None = None,
+        ports: list[int] | None = None,
+    ) -> list[OmadaStatPoint]:
+        """Get device statistics samples (times are epoch seconds; default: trailing 24 hours)."""
+        if device_type not in ("gateway", "switch", "ap"):
+            raise ValueError("Device type must be 'gateway', 'switch' or 'ap'")
+        if granularity not in ("5min", "hourly", "daily"):
+            raise ValueError("Granularity must be '5min', 'hourly' or 'daily'")
+        if end is None:
+            end = int(time.time())
+        if start is None:
+            start = end - 24 * 60 * 60
+        if start >= end:
+            raise ValueError("Statistics start must precede end")
+        body: dict[str, object] = {"start": start, "end": end}
+        if attrs:
+            body["attrs"] = list(attrs)
+        if ports:
+            body["ports"] = list(ports)
+        url = self._api.format_url(f"stat/{mac}/{granularity}?type={device_type}", self._site_id)
+        result = await self._api.request("post", url, json=body)
+        return [OmadaStatPoint(d) for d in result]
+
+    async def get_site_config(self) -> OmadaSiteConfig:
+        """Get site identity and feature configuration."""
+        result = await self._api.request("get", self._api.format_url("setting", self._site_id))
+        return OmadaSiteConfig(result)
+
+    async def get_wan_ports(self) -> list[OmadaWanPort]:
+        """Get gateway WAN/LAN port role assignments."""
+        result = await self._api.request("get", self._api.format_url("setting/wan/networks", self._site_id))
+        ports = result.get("osgPortInfo", {}).get("wanLanPortSettings", [])
+        return [OmadaWanPort(d) for d in ports]
+
+    async def get_rogue_aps(self) -> list[OmadaRogueAp]:
+        """Get detected rogue access points."""
+        url = self._api.format_url("insight/rogueaps", self._site_id)
+        return [OmadaRogueAp(d) async for d in self._api.iterate_pages(url)]
+
+    async def get_hotspot_clients(self) -> list[OmadaHotspotClient]:
+        """Get authorized hotspot clients for this site."""
+        url = self._api.format_url(f"hotspot/sites/{self._site_id}/clients")
+        return [OmadaHotspotClient(d) async for d in self._api.iterate_pages(url)]
+
+    async def get_hotspot_dashboard(self, start: int | None = None, end: int | None = None) -> OmadaHotspotDashboard:
+        """Get hotspot usage summary over an epoch-seconds range (default: trailing 7 days)."""
+        if end is None:
+            end = int(time.time())
+        if start is None:
+            start = end - 7 * 24 * 60 * 60
+        if start >= end:
+            raise ValueError("Dashboard start must precede end")
+        url = self._api.format_url(f"hotspot/sites/{self._site_id}/dashboard/statistic")
+        result = await self._api.request("get", url, {"start": start, "end": end})
+        return OmadaHotspotDashboard(result)
+
+    async def get_static_routes(self) -> list[OmadaStaticRoute]:
+        """Get all static routes for this site."""
+        url = self._api.format_url("setting/transmission/staticRoutings", self._site_id)
+        return [OmadaStaticRoute(d) async for d in self._api.iterate_pages(url)]
+
+    async def get_routing_table(self, source: str = "gateway") -> list[OmadaRouteEntry]:
+        """Get the live routing table of the gateway (or a switch)."""
+        if source not in ("gateway", "switch"):
+            raise ValueError("Routing table source must be 'gateway' or 'switch'")
+        url = self._api.format_url(f"insight/routing/{source}", self._site_id)
+        return [OmadaRouteEntry(d) async for d in self._api.iterate_pages(url)]
+
+    async def get_port_forwardings(self) -> list[OmadaPortForwarding]:
+        """Get all NAT port-forwarding rules for this site."""
+        url = self._api.format_url("setting/transmission/portForwardings", self._site_id)
+        return [OmadaPortForwarding(d) async for d in self._api.iterate_pages(url)]
+
+    async def get_port_forwarding_status(self, source: str = "user") -> list[OmadaPortForwardingStatus]:
+        """Get live port-forwarding counters (user-defined or UPnP rules)."""
+        if source not in ("user", "upnp"):
+            raise ValueError("Port-forwarding status source must be 'user' or 'upnp'")
+        url = self._api.format_url(f"insight/portForwarding/{source}", self._site_id)
+        return [OmadaPortForwardingStatus(d) async for d in self._api.iterate_pages(url)]
+
+    async def preview_forwarding_create(self, settings: PortForwardingCreate) -> dict:
+        """Validate a port-forwarding create and return its payload without writing."""
+        names = {r.name for r in await self.get_port_forwardings()}
+        if settings.name in names:
+            raise ValueError("Port-forwarding name already exists")
+        return settings.payload()
+
+    async def create_port_forwarding(self, settings: PortForwardingCreate) -> OmadaPortForwarding:
+        """Create one port-forwarding rule and verify it by re-listing."""
+        payload = await self.preview_forwarding_create(settings)
+        try:
+            await self._api.request("post", self._api.format_url("setting/transmission/portForwardings", self._site_id), json=payload)
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "Port-forwarding create response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            rules = await self.get_port_forwardings()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "Port-forwarding create read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        matches = [r for r in rules if r.name == settings.name]
+        if len(matches) != 1:
+            raise OmadaClientException("Port-forwarding create read-back failed; inspect controller state before retrying")
+        return matches[0]
+
+    async def preview_forwarding_update(
+        self, target: str, settings: PortForwardingUpdate, *, by_id: bool = False
+    ) -> tuple[OmadaPortForwarding, dict]:
+        """Resolve a unique rule (strict ID when by_id=True) and build its payload without writing."""
+        rules = await self.get_port_forwardings()
+        rule = resolve_forwarding_target(target, rules, by_id=by_id)
+        if settings.name is not None and any(r.name == settings.name and r.id != rule.id for r in rules):
+            raise ValueError("Port-forwarding name already exists")
+        return rule, settings.payload(rule)
+
+    async def update_port_forwarding(self, target: str, settings: PortForwardingUpdate, *, by_id: bool = False) -> OmadaPortForwarding:
+        """Update one port-forwarding rule and verify it by re-listing."""
+        rule, payload = await self.preview_forwarding_update(target, settings, by_id=by_id)
+        try:
+            await self._api.request(
+                "put", self._api.format_url(f"setting/transmission/portForwardings/{rule.id}", self._site_id), json=payload
+            )
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "Port-forwarding update response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            rules = await self.get_port_forwardings()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "Port-forwarding update read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        matches = [r for r in rules if r.id == rule.id]
+        if len(matches) != 1:
+            raise OmadaClientException("Port-forwarding update read-back failed; inspect controller state before retrying")
+        return matches[0]
+
+    async def delete_port_forwarding(self, target: str, *, by_id: bool = False) -> None:
+        """Delete one port-forwarding rule and verify absence."""
+        rule = resolve_forwarding_target(target, await self.get_port_forwardings(), by_id=by_id)
+        try:
+            await self._api.request("delete", self._api.format_url(f"setting/transmission/portForwardings/{rule.id}", self._site_id))
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "Port-forwarding delete response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            rules = await self.get_port_forwardings()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "Port-forwarding delete read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        if any(r.id == rule.id for r in rules):
+            raise OmadaClientException("Port-forwarding delete read-back failed; inspect controller state before retrying")
+
+    async def preview_static_route_create(self, settings: StaticRouteCreate) -> dict:
+        """Validate a static-route create and return its payload without writing."""
+        names = {r.name for r in await self.get_static_routes()}
+        if settings.name in names:
+            raise ValueError("Static-route name already exists")
+        return settings.payload()
+
+    async def create_static_route(self, settings: StaticRouteCreate) -> OmadaStaticRoute:
+        """Create one static route and verify it by re-listing."""
+        payload = await self.preview_static_route_create(settings)
+        try:
+            await self._api.request("post", self._api.format_url("setting/transmission/staticRoutings", self._site_id), json=payload)
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "Static-route create response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            routes = await self.get_static_routes()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "Static-route create read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        matches = [r for r in routes if r.name == settings.name]
+        if len(matches) != 1:
+            raise OmadaClientException("Static-route create read-back failed; inspect controller state before retrying")
+        return matches[0]
+
+    async def preview_static_route_update(
+        self, target: str, settings: StaticRouteUpdate, *, by_id: bool = False
+    ) -> tuple[OmadaStaticRoute, dict]:
+        """Resolve a unique route (strict ID when by_id=True) and build its payload without writing."""
+        routes = await self.get_static_routes()
+        route = resolve_static_route_target(target, routes, by_id=by_id)
+        if settings.name is not None and any(r.name == settings.name and r.id != route.id for r in routes):
+            raise ValueError("Static-route name already exists")
+        return route, settings.payload(route)
+
+    async def update_static_route(self, target: str, settings: StaticRouteUpdate, *, by_id: bool = False) -> OmadaStaticRoute:
+        """Update one static route and verify it by re-listing."""
+        route, payload = await self.preview_static_route_update(target, settings, by_id=by_id)
+        try:
+            await self._api.request(
+                "put", self._api.format_url(f"setting/transmission/staticRoutings/{route.id}", self._site_id), json=payload
+            )
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "Static-route update response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            routes = await self.get_static_routes()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "Static-route update read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        matches = [r for r in routes if r.id == route.id]
+        if len(matches) != 1:
+            raise OmadaClientException("Static-route update read-back failed; inspect controller state before retrying")
+        return matches[0]
+
+    async def delete_static_route(self, target: str, *, by_id: bool = False) -> None:
+        """Delete one static route and verify absence."""
+        route = resolve_static_route_target(target, await self.get_static_routes(), by_id=by_id)
+        try:
+            await self._api.request("delete", self._api.format_url(f"setting/transmission/staticRoutings/{route.id}", self._site_id))
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "Static-route delete response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            routes = await self.get_static_routes()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "Static-route delete read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        if any(r.id == route.id for r in routes):
+            raise OmadaClientException("Static-route delete read-back failed; inspect controller state before retrying")
+
+    async def get_gateway_acls(self) -> list[GatewayAcl]:
+        """Get all gateway ACL rules for this site."""
+        url = self._api.format_url("setting/firewall/acls", self._site_id)
+        return [GatewayAcl(d) async for d in self._api.iterate_pages(url, {"type": 0})]
+
+    async def get_switch_acls(self) -> list[SwitchAcl]:
+        """Get all switch ACL rules for this site."""
+        url = self._api.format_url("setting/firewall/acls", self._site_id)
+        return [SwitchAcl(d) async for d in self._api.iterate_pages(url, {"type": 1})]
+
+    async def get_eap_acls(self) -> list[EapAcl]:
+        """Get all EAP ACL rules for this site."""
+        url = self._api.format_url("setting/firewall/acls", self._site_id)
+        return [EapAcl(d) async for d in self._api.iterate_pages(url, {"type": 2})]
+
+    async def preview_gateway_acl_create(self, settings: GatewayAclCreate) -> dict:
+        """Validate a gateway ACL create and return its payload without writing."""
+        names = {r.name for r in await self.get_gateway_acls()}
+        if settings.name in names:
+            raise ValueError("ACL rule name already exists")
+        return settings.payload()
+
+    async def create_gateway_acl(self, settings: GatewayAclCreate) -> GatewayAcl:
+        """Create one gateway ACL rule and verify it by re-listing."""
+        payload = await self.preview_gateway_acl_create(settings)
+        try:
+            await self._api.request("post", self._api.format_url("setting/firewall/acls", self._site_id), json=payload)
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "ACL create response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            rules = await self.get_gateway_acls()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "ACL create read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        matches = [r for r in rules if r.name == settings.name]
+        if len(matches) != 1:
+            raise OmadaClientException("ACL create read-back failed; inspect controller state before retrying")
+        return matches[0]
+
+    async def preview_gateway_acl_update(self, target: str, settings: GatewayAclUpdate, *, by_id: bool = False) -> tuple[GatewayAcl, dict]:
+        """Resolve a unique rule (strict ID when by_id=True) and build its payload without writing."""
+        rules = await self.get_gateway_acls()
+        rule = resolve_acl_target(target, rules, by_id=by_id)
+        if settings.name is not None and any(r.name == settings.name and r.id != rule.id for r in rules):
+            raise ValueError("ACL rule name already exists")
+        return rule, settings.payload(rule)
+
+    async def update_gateway_acl(self, target: str, settings: GatewayAclUpdate, *, by_id: bool = False) -> GatewayAcl:
+        """Update one gateway ACL rule and verify it by re-listing."""
+        rule, payload = await self.preview_gateway_acl_update(target, settings, by_id=by_id)
+        try:
+            await self._api.request("put", self._api.format_url(f"setting/firewall/acls/{rule.id}", self._site_id), json=payload)
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "ACL update response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            rules = await self.get_gateway_acls()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "ACL update read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        matches = [r for r in rules if r.id == rule.id]
+        if len(matches) != 1:
+            raise OmadaClientException("ACL update read-back failed; inspect controller state before retrying")
+        if settings.name is not None and matches[0].name != settings.name:
+            raise OmadaClientException("ACL update read-back failed; inspect controller state before retrying")
+        return matches[0]
+
+    async def delete_gateway_acl(self, target: str, *, by_id: bool = False) -> None:
+        """Delete one gateway ACL rule and verify absence."""
+        rule = resolve_acl_target(target, await self.get_gateway_acls(), by_id=by_id)
+        try:
+            await self._api.request("delete", self._api.format_url(f"setting/firewall/acls/{rule.id}", self._site_id))
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "ACL delete response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            rules = await self.get_gateway_acls()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "ACL delete read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        if any(r.id == rule.id for r in rules):
+            raise OmadaClientException("ACL delete read-back failed; inspect controller state before retrying")
+
+    async def get_url_filters(self, scope: str = "gateway") -> list[OmadaUrlFilter]:
+        """Get URL-filtering rules for gateway or EAP scope."""
+        if scope not in ("gateway", "eap"):
+            raise ValueError("URL filter scope must be 'gateway' or 'eap'")
+        url = self._api.format_url("setting/firewall/urlfilterings", self._site_id)
+        params = {"type": "ap" if scope == "eap" else "gateway"}
+        return [OmadaUrlFilter(d) async for d in self._api.iterate_pages(url, params)]
+
+    async def preview_urlfilter_create(self, settings: UrlFilterCreate) -> dict:
+        """Validate a URL-filter create and return its payload without writing."""
+        names = {r.name for r in await self.get_url_filters()}
+        if settings.name in names:
+            raise ValueError("URL-filter name already exists")
+        return settings.payload()
+
+    async def create_url_filter(self, settings: UrlFilterCreate) -> OmadaUrlFilter:
+        """Create one URL-filtering rule and verify it by re-listing."""
+        payload = await self.preview_urlfilter_create(settings)
+        try:
+            await self._api.request("post", self._api.format_url("setting/firewall/urlfilterings", self._site_id), json=payload)
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "URL-filter create response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            rules = await self.get_url_filters()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "URL-filter create read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        matches = [r for r in rules if r.name == settings.name]
+        if len(matches) != 1:
+            raise OmadaClientException("URL-filter create read-back failed; inspect controller state before retrying")
+        return matches[0]
+
+    async def preview_urlfilter_update(self, target: str, settings: UrlFilterUpdate, *, by_id: bool = False) -> tuple[OmadaUrlFilter, dict]:
+        """Resolve a unique rule (strict ID when by_id=True) and build its payload without writing."""
+        rules = await self.get_url_filters()
+        rule = resolve_urlfilter_target(target, rules, by_id=by_id)
+        if settings.name is not None and any(r.name == settings.name and r.id != rule.id for r in rules):
+            raise ValueError("URL-filter name already exists")
+        return rule, settings.payload(rule)
+
+    async def update_url_filter(self, target: str, settings: UrlFilterUpdate, *, by_id: bool = False) -> OmadaUrlFilter:
+        """Update one URL-filtering rule and verify it by re-listing."""
+        rule, payload = await self.preview_urlfilter_update(target, settings, by_id=by_id)
+        try:
+            await self._api.request("put", self._api.format_url(f"setting/firewall/urlfilterings/{rule.id}", self._site_id), json=payload)
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "URL-filter update response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            rules = await self.get_url_filters()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "URL-filter update read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        matches = [r for r in rules if r.id == rule.id]
+        if len(matches) != 1:
+            raise OmadaClientException("URL-filter update read-back failed; inspect controller state before retrying")
+        if settings.name is not None and matches[0].name != settings.name:
+            raise OmadaClientException("URL-filter update read-back failed; inspect controller state before retrying")
+        return matches[0]
+
+    async def delete_url_filter(self, target: str, *, by_id: bool = False) -> None:
+        """Delete one URL-filtering rule and verify absence."""
+        rule = resolve_urlfilter_target(target, await self.get_url_filters(), by_id=by_id)
+        try:
+            await self._api.request("delete", self._api.format_url(f"setting/firewall/urlfilterings/{rule.id}", self._site_id))
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "URL-filter delete response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            rules = await self.get_url_filters()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "URL-filter delete read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        if any(r.id == rule.id for r in rules):
+            raise OmadaClientException("URL-filter delete read-back failed; inspect controller state before retrying")
+
+    async def get_attack_defense(self) -> OmadaAttackDefense:
+        """Get gateway flood-defense and packet-anomaly-defense configuration."""
+        result = await self._api.request("get", self._api.format_url("setting/firewall/attackdefense", self._site_id))
+        return OmadaAttackDefense(result)
+
+    async def get_firewall(self) -> OmadaFirewall:
+        """Get gateway firewall state timeouts and options."""
+        result = await self._api.request("get", self._api.format_url("setting/firewall/timeout", self._site_id))
+        return OmadaFirewall(result)
+
+    async def preview_attack_defense_update(self, changes: dict[str, bool]) -> tuple[OmadaAttackDefense, dict]:
+        """Validate attack-defense changes and build the merged body without writing."""
+        unknown = changes.keys() - ATTACK_DEFENSE_FIELDS
+        if unknown:
+            raise ValueError(f"Unsupported attack-defense fields: {', '.join(sorted(unknown))}")
+        if not all(type(v) is bool for v in changes.values()):
+            raise ValueError("Attack-defense values must be booleans")
+        current = await self.get_attack_defense()
+        body = dict(current.raw_data)
+        body.update(changes)
+        return current, body
+
+    async def update_attack_defense(self, changes: dict[str, bool]) -> OmadaAttackDefense:
+        """Apply attack-defense toggles and verify them by re-reading."""
+        if not changes:
+            raise ValueError("At least one attack-defense change is required")
+        _, payload = await self.preview_attack_defense_update(changes)
+        try:
+            await self._api.request("put", self._api.format_url("setting/firewall/attackdefense", self._site_id), json=payload)
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "Attack-defense update response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            updated = await self.get_attack_defense()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "Attack-defense update read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        if any(updated.raw_data.get(k) != v for k, v in changes.items()):
+            raise OmadaClientException("Attack-defense update read-back failed; inspect controller state before retrying")
+        return updated
+
+    async def preview_firewall_update(self, changes: dict[str, int | bool]) -> tuple[OmadaFirewall, dict]:
+        """Validate firewall changes and build the merged body without writing."""
+        unknown = changes.keys() - FIREWALL_INT_FIELDS - FIREWALL_BOOL_FIELDS
+        if unknown:
+            raise ValueError(f"Unsupported firewall fields: {', '.join(sorted(unknown))}")
+        for key, value in changes.items():
+            if key in FIREWALL_INT_FIELDS:
+                if type(value) is not int or not FIREWALL_TIMEOUT_MIN <= value <= FIREWALL_TIMEOUT_MAX:
+                    raise ValueError(f"Invalid {key}: expected an integer {FIREWALL_TIMEOUT_MIN}-{FIREWALL_TIMEOUT_MAX}")
+            elif type(value) is not bool:
+                raise ValueError(f"Invalid {key}: expected a boolean")
+        current = await self.get_firewall()
+        body = dict(current.raw_data)
+        body.update(changes)
+        return current, body
+
+    async def update_firewall(self, changes: dict[str, int | bool]) -> OmadaFirewall:
+        """Apply firewall timeouts/options and verify them by re-reading."""
+        if not changes:
+            raise ValueError("At least one firewall change is required")
+        _, payload = await self.preview_firewall_update(changes)
+        try:
+            await self._api.request("put", self._api.format_url("setting/firewall/timeout", self._site_id), json=payload)
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "Firewall update response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            updated = await self.get_firewall()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "Firewall update read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        if any(updated.raw_data.get(k) != v for k, v in changes.items()):
+            raise OmadaClientException("Firewall update read-back failed; inspect controller state before retrying")
+        return updated
+
+    async def get_ip_mac_bindings(self) -> list[IpMacBinding]:
+        """Get all IP-MAC binding entries for this site."""
+        url = self._api.format_url("setting/firewall/imbs", self._site_id)
+        return [IpMacBinding(d) async for d in self._api.iterate_pages(url)]
+
+    async def get_ip_mac_binding_config(self) -> OmadaIpMacBindingConfig:
+        """Get site-wide IP-MAC binding enforcement configuration."""
+        result = await self._api.request("get", self._api.format_url("setting/firewall/imb", self._site_id))
+        return OmadaIpMacBindingConfig(result)
+
+    async def preview_binding_create(self, settings: IpMacBindingCreate) -> dict:
+        """Validate an IP-MAC binding create and return its payload without writing."""
+        for binding in await self.get_ip_mac_bindings():
+            if binding.mac == settings.mac or binding.ip == settings.ip:
+                raise ValueError("IP-MAC binding for this MAC or IP already exists")
+        return settings.payload()
+
+    async def create_ip_mac_binding(self, settings: IpMacBindingCreate) -> IpMacBinding:
+        """Create one IP-MAC binding and verify it by re-listing."""
+        payload = await self.preview_binding_create(settings)
+        try:
+            await self._api.request("post", self._api.format_url("setting/firewall/imbs", self._site_id), json=payload)
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "IP-MAC binding create response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            bindings = await self.get_ip_mac_bindings()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "IP-MAC binding create read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        matches = [b for b in bindings if b.mac == settings.mac]
+        if len(matches) != 1:
+            raise OmadaClientException("IP-MAC binding create read-back failed; inspect controller state before retrying")
+        return matches[0]
+
+    async def preview_binding_update(self, target: str, settings: IpMacBindingUpdate, *, by_id: bool = False) -> tuple[IpMacBinding, dict]:
+        """Resolve a unique binding (strict ID when by_id=True) and build its payload without writing."""
+        bindings = await self.get_ip_mac_bindings()
+        binding = resolve_binding_target(target, bindings, by_id=by_id)
+        if settings.mac is not None and any(b.mac == settings.mac and b.id != binding.id for b in bindings):
+            raise ValueError("IP-MAC binding for this MAC already exists")
+        if settings.ip is not None and any(b.ip == settings.ip and b.id != binding.id for b in bindings):
+            raise ValueError("IP-MAC binding for this IP already exists")
+        return binding, settings.payload(binding)
+
+    async def update_ip_mac_binding(self, target: str, settings: IpMacBindingUpdate, *, by_id: bool = False) -> IpMacBinding:
+        """Update one IP-MAC binding and verify it by re-listing."""
+        binding, payload = await self.preview_binding_update(target, settings, by_id=by_id)
+        try:
+            await self._api.request("put", self._api.format_url(f"setting/firewall/imbs/{binding.id}", self._site_id), json=payload)
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "IP-MAC binding update response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            bindings = await self.get_ip_mac_bindings()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "IP-MAC binding update read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        matches = [b for b in bindings if b.id == binding.id]
+        if len(matches) != 1:
+            raise OmadaClientException("IP-MAC binding update read-back failed; inspect controller state before retrying")
+        return matches[0]
+
+    async def delete_ip_mac_binding(self, target: str, *, by_id: bool = False) -> None:
+        """Delete one IP-MAC binding and verify absence."""
+        binding = resolve_binding_target(target, await self.get_ip_mac_bindings(), by_id=by_id)
+        try:
+            await self._api.request("delete", self._api.format_url(f"setting/firewall/imbs/{binding.id}", self._site_id))
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "IP-MAC binding delete response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            bindings = await self.get_ip_mac_bindings()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "IP-MAC binding delete read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        if any(b.id == binding.id for b in bindings):
+            raise OmadaClientException("IP-MAC binding delete read-back failed; inspect controller state before retrying")
+
+    async def get_ddns_entries(self) -> list[OmadaDdnsEntry]:
+        """Get all dynamic-DNS entries for this site."""
+        url = self._api.format_url("setting/service/ddns", self._site_id)
+        return [OmadaDdnsEntry(d) async for d in self._api.iterate_pages(url)]
+
+    async def get_mdns_rules(self) -> list[OmadaMdnsRule]:
+        """Get all mDNS rules for this site."""
+        url = self._api.format_url("setting/service/mdns", self._site_id)
+        return [OmadaMdnsRule(d) async for d in self._api.iterate_pages(url)]
+
+    async def get_snmp_config(self) -> OmadaSnmpConfig:
+        """Get site SNMP service configuration."""
+        result = await self._api.request("get", self._api.format_url("setting/snmp", self._site_id))
+        return OmadaSnmpConfig(result)
+
+    async def get_upnp_config(self) -> OmadaUpnpConfig:
+        """Get site UPnP service configuration."""
+        result = await self._api.request("get", self._api.format_url("setting/upnp", self._site_id))
+        return OmadaUpnpConfig(result)
+
+    async def get_ssh_config(self) -> OmadaSshConfig:
+        """Get site SSH service configuration."""
+        result = await self._api.request("get", self._api.format_url("setting/ssh", self._site_id))
+        return OmadaSshConfig(result)
+
+    async def get_reboot_schedules(self) -> list[OmadaRebootSchedule]:
+        """Get all reboot schedules for this site."""
+        url = self._api.format_url("setting/service/rebootSchedules", self._site_id)
+        return [OmadaRebootSchedule(d) async for d in self._api.iterate_pages(url)]
+
+    async def get_port_schedules(self) -> list[OmadaPortSchedule]:
+        """Get all port schedules for this site."""
+        result = await self._api.request("get", self._api.format_url("setting/port-schedules", self._site_id))
+        data = result.get("data", []) if isinstance(result, dict) else []
+        return [OmadaPortSchedule(d) for d in data]
+
+    async def get_iptv_config(self) -> OmadaIptvConfig:
+        """Get site IPTV/IGMP service configuration."""
+        result = await self._api.request("get", self._api.format_url("setting/iptv", self._site_id))
+        return OmadaIptvConfig(result)
+
+    async def preview_reboot_create(self, settings: RebootScheduleCreate) -> dict:
+        """Validate a reboot-schedule create and return its payload without writing."""
+        names = {s.name for s in await self.get_reboot_schedules()}
+        if settings.name in names:
+            raise ValueError("Reboot-schedule name already exists")
+        return settings.payload()
+
+    async def create_reboot_schedule(self, settings: RebootScheduleCreate) -> OmadaRebootSchedule:
+        """Create one reboot schedule and verify it by re-listing."""
+        payload = await self.preview_reboot_create(settings)
+        try:
+            await self._api.request("post", self._api.format_url("setting/service/rebootSchedules", self._site_id), json=payload)
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "Reboot-schedule create response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            schedules = await self.get_reboot_schedules()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "Reboot-schedule create read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        matches = [s for s in schedules if s.name == settings.name]
+        if len(matches) != 1:
+            raise OmadaClientException("Reboot-schedule create read-back failed; inspect controller state before retrying")
+        return matches[0]
+
+    async def preview_reboot_update(
+        self, target: str, settings: RebootScheduleUpdate, *, by_id: bool = False
+    ) -> tuple[OmadaRebootSchedule, dict]:
+        """Resolve a unique schedule (strict ID when by_id=True) and build its payload without writing."""
+        schedules = await self.get_reboot_schedules()
+        schedule = resolve_reboot_target(target, schedules, by_id=by_id)
+        if settings.name is not None and any(s.name == settings.name and s.id != schedule.id for s in schedules):
+            raise ValueError("Reboot-schedule name already exists")
+        return schedule, settings.payload(schedule)
+
+    async def update_reboot_schedule(self, target: str, settings: RebootScheduleUpdate, *, by_id: bool = False) -> OmadaRebootSchedule:
+        """Update one reboot schedule and verify it by re-listing."""
+        schedule, payload = await self.preview_reboot_update(target, settings, by_id=by_id)
+        try:
+            await self._api.request(
+                "put", self._api.format_url(f"setting/service/rebootSchedules/{schedule.id}", self._site_id), json=payload
+            )
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "Reboot-schedule update response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            schedules = await self.get_reboot_schedules()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "Reboot-schedule update read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        matches = [s for s in schedules if s.id == schedule.id]
+        if len(matches) != 1:
+            raise OmadaClientException("Reboot-schedule update read-back failed; inspect controller state before retrying")
+        return matches[0]
+
+    async def delete_reboot_schedule(self, target: str, *, by_id: bool = False) -> None:
+        """Delete one reboot schedule and verify absence."""
+        schedule = resolve_reboot_target(target, await self.get_reboot_schedules(), by_id=by_id)
+        try:
+            await self._api.request("delete", self._api.format_url(f"setting/service/rebootSchedules/{schedule.id}", self._site_id))
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "Reboot-schedule delete response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            schedules = await self.get_reboot_schedules()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "Reboot-schedule delete read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        if any(s.id == schedule.id for s in schedules):
+            raise OmadaClientException("Reboot-schedule delete read-back failed; inspect controller state before retrying")
+
+    async def update_upnp(self, settings: UpnpUpdate) -> OmadaUpnpConfig:
+        """Apply UPnP changes and verify them by re-reading."""
+        payload = settings.payload(await self.get_upnp_config())
+        try:
+            await self._api.request("put", self._api.format_url("setting/upnp", self._site_id), json=payload)
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "UPnP update response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            return await self.get_upnp_config()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "UPnP update read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+
+    async def set_ssh_enabled(self, enabled: bool) -> OmadaSshConfig:
+        """Enable or disable device SSH access and verify by re-reading."""
+        if type(enabled) is not bool:
+            raise ValueError("SSH enabled must be a boolean")
+        body = dict((await self.get_ssh_config()).raw_data)
+        body["sshEnable"] = enabled
+        try:
+            await self._api.request("put", self._api.format_url("setting/ssh", self._site_id), json=body)
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "SSH update response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            updated = await self.get_ssh_config()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "SSH update read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        if updated.enabled != enabled:
+            raise OmadaClientException("SSH update read-back failed; inspect controller state before retrying")
+        return updated
+
+    async def update_iptv(self, settings: IptvUpdate) -> OmadaIptvConfig:
+        """Apply IPTV/IGMP toggles and verify them by re-reading."""
+        current = await self.get_iptv_config()
+        try:
+            await self._api.request("put", self._api.format_url("setting/iptv", self._site_id), json=settings.payload(current))
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "IPTV update response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            updated = await self.get_iptv_config()
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "IPTV update read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        if settings.iptv_enabled is not None and updated.iptv_enabled != settings.iptv_enabled:
+            raise OmadaClientException("IPTV update read-back failed; inspect controller state before retrying")
+        if settings.igmp_proxy_enabled is not None and updated.igmp_proxy_enabled != settings.igmp_proxy_enabled:
+            raise OmadaClientException("IPTV update read-back failed; inspect controller state before retrying")
+        return updated
+
+    async def preview_ssid_create(self, wlan_id: str, settings: SsidCreate) -> dict:
+        """Validate an SSID create and return its payload without writing."""
+        names = {s.name for s in await self.get_ssids(wlan_id)}
+        if settings.name in names:
+            raise ValueError("SSID name already exists in this WLAN group")
+        return settings.payload()
+
+    async def preview_ssid_update(self, wlan_id: str, target: str, settings: SsidUpdate, *, by_id: bool = False) -> tuple[OmadaSsid, dict]:
+        """Resolve a unique SSID (strict ID when by_id=True) and build its payload without writing."""
+        ssids = await self.get_ssids(wlan_id)
+        ssid = resolve_ssid_target(target, ssids, by_id=by_id)
+        if settings.name is not None and any(s.name == settings.name and s.id != ssid.id for s in ssids):
+            raise ValueError("SSID name already exists in this WLAN group")
+        return ssid, settings.payload(ssid)
+
+    async def preview_ssid_delete(self, wlan_id: str, target: str, *, by_id: bool = False) -> OmadaSsid:
+        """Validate an SSID deletion; by_id=True never falls back to names."""
+        return resolve_ssid_target(target, await self.get_ssids(wlan_id), by_id=by_id)
+
+    async def create_ssid(self, wlan_id: str, settings: SsidCreate) -> OmadaSsid:
+        """Create one SSID and verify it by re-listing."""
+        payload = await self.preview_ssid_create(wlan_id, settings)
+        try:
+            result = await self._api.request("post", self._api.format_url(f"setting/wlans/{wlan_id}/ssids", self._site_id), json=payload)
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "SSID create response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        ssid_id = result.get("ssidId") if isinstance(result, dict) else None
+        try:
+            ssids = await self.get_ssids(wlan_id)
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "SSID create read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        matches = [s for s in ssids if (ssid_id is not None and s.id == ssid_id) or (s.name == settings.name)]
+        if len(matches) != 1:
+            raise OmadaClientException("SSID create read-back failed; inspect controller state before retrying")
+        try:
+            validate_ssid_target(matches[0])
+        except ValueError as error:
+            raise OmadaClientException("SSID create read-back metadata failed validation; inspect controller state") from error
+        return matches[0]
+
+    async def update_ssid(self, wlan_id: str, target: str, settings: SsidUpdate, *, by_id: bool = False) -> OmadaSsid:
+        """Update one SSID and verify it by re-listing; use by_id=True for an already-resolved ID."""
+        ssid, payload = await self.preview_ssid_update(wlan_id, target, settings, by_id=by_id)
+        try:
+            await self._api.request("patch", self._api.format_url(f"setting/wlans/{wlan_id}/ssids/{ssid.id}", self._site_id), json=payload)
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "SSID update response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            ssids = await self.get_ssids(wlan_id)
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "SSID update read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        matches = [s for s in ssids if s.id == ssid.id]
+        if len(matches) != 1:
+            raise OmadaClientException("SSID update read-back failed; inspect controller state before retrying")
+        if settings.name is not None and matches[0].name != settings.name:
+            raise OmadaClientException("SSID update read-back failed; inspect controller state before retrying")
+        try:
+            validate_ssid_target(matches[0])
+        except ValueError as error:
+            raise OmadaClientException("SSID update read-back metadata failed validation; inspect controller state") from error
+        return matches[0]
+
+    async def delete_ssid(self, wlan_id: str, target: str, *, by_id: bool = False) -> None:
+        """Delete one SSID and verify absence; use by_id=True for an already-resolved ID."""
+        ssid = await self.preview_ssid_delete(wlan_id, target, by_id=by_id)
+        try:
+            await self._api.request("delete", self._api.format_url(f"setting/wlans/{wlan_id}/ssids/{ssid.id}", self._site_id))
+        except (ConnectionFailed, TimeoutError) as error:
+            raise OmadaClientException(
+                "SSID delete response lost; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        try:
+            ssids = await self.get_ssids(wlan_id)
+        except (OmadaClientException, TimeoutError) as error:
+            raise OmadaClientException(
+                "SSID delete read-back failed; write may have succeeded; inspect controller state before retrying"
+            ) from error
+        if any(s.id == ssid.id for s in ssids):
+            raise OmadaClientException("SSID delete read-back failed; inspect controller state before retrying")
+
+    @staticmethod
+    def _log_time_range(time_start: int | None, time_end: int | None, days: int = 7) -> tuple[int, int]:
+        """Resolve an epoch-millis log range, defaulting to the trailing `days` (the controller rejects unbounded log queries)."""
+        end = time_end if time_end is not None else int(time.time() * 1000)
+        start = time_start if time_start is not None else end - days * 24 * 60 * 60 * 1000
+        return start, end
+
+    async def get_alerts(
+        self,
+        time_start: int | None = None,
+        time_end: int | None = None,
+        resolved: bool | None = None,
+    ) -> list[OmadaAlert]:
+        """Get site alerts over an epoch-millis range (default: trailing 7 days), optionally filtered by resolved state."""
+        start, end = self._log_time_range(time_start, time_end)
+        params: dict[str, object] = {"filters.timeStart": start, "filters.timeEnd": end}
+        if resolved is not None:
+            params["filters.resolved"] = "true" if resolved else "false"
+        url = self._api.format_url("logs/alerts", self._site_id)
+        return [OmadaAlert(d) async for d in self._api.iterate_pages(url, params)]
+
+    async def get_events(
+        self,
+        time_start: int | None = None,
+        time_end: int | None = None,
+    ) -> list[OmadaEvent]:
+        """Get site events over an epoch-millis range (default: trailing 7 days)."""
+        start, end = self._log_time_range(time_start, time_end)
+        params: dict[str, object] = {"filters.timeStart": start, "filters.timeEnd": end}
+        url = self._api.format_url("logs/events", self._site_id)
+        return [OmadaEvent(d) async for d in self._api.iterate_pages(url, params)]
+
+    async def get_audit_logs(
+        self,
+        time_start: int | None = None,
+        time_end: int | None = None,
+    ) -> list[OmadaAuditLog]:
+        """Get site audit logs over an epoch-millis range (default: trailing 7 days)."""
+        start, end = self._log_time_range(time_start, time_end)
+        params: dict[str, object] = {"filters.times": json.dumps([{"timeStart": start, "timeEnd": end}])}
+        url = self._api.format_url("audit/logs", self._site_id)
+        return [OmadaAuditLog(d) async for d in self._api.iterate_pages(url, params)]

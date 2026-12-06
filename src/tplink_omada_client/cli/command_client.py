@@ -3,7 +3,7 @@
 import datetime
 from argparse import ArgumentError, _SubParsersAction
 
-from tplink_omada_client import OmadaClientFixedAddress, OmadaClientSettings
+from tplink_omada_client import OmadaClientFixedAddress, OmadaClientRateLimit, OmadaClientSettings
 from tplink_omada_client.clients import OmadaConnectedClient, OmadaWiredClientDetails, OmadaWirelessClientDetails
 
 from .config import get_target_config, to_omada_connection
@@ -19,7 +19,14 @@ async def command_client(args) -> int:
         site_client = await client.get_site_client(config.site)
         mac = await get_client_mac(site_client, args["mac"])
 
-        if args["set_name"] or args["lock_to_ap"] or args["unlock"] or args["fixed_ip"] or args["dynamic_ip"]:
+        rate_args = (
+            args["rate_enable"] is not None
+            or args["down_limit"] is not None
+            or args["up_limit"] is not None
+            or args["down_unit"] is not None
+            or args["up_unit"] is not None
+        )
+        if args["set_name"] or args["lock_to_ap"] or args["unlock"] or args["fixed_ip"] or args["dynamic_ip"] or rate_args:
             settings = OmadaClientSettings()
             if args["set_name"]:
                 settings.name = args["set_name"]
@@ -33,6 +40,19 @@ async def command_client(args) -> int:
                 if not args["network"]:
                     raise ArgumentError(args["network"], "Network ID must be specified when reserving an IP address")
                 settings.fixed_address = OmadaClientFixedAddress(network_id=args["network"], ip_address=args["fixed_ip"])
+            if rate_args:
+                enabled = args["rate_enable"]
+                if enabled is None and (args["down_limit"] is not None or args["up_limit"] is not None):
+                    enabled = True
+                settings.rate_limit = OmadaClientRateLimit(
+                    enabled=enabled,
+                    down_enabled=args["down_limit"] is not None or None,
+                    down_limit=args["down_limit"],
+                    down_unit=args["down_unit"],
+                    up_enabled=args["up_limit"] is not None or None,
+                    up_limit=args["up_limit"],
+                    up_unit=args["up_unit"],
+                )
             client = await site_client.update_client(mac, settings)
         else:
             client = await site_client.get_client(mac)
@@ -64,6 +84,12 @@ def print_client(client: OmadaConnectedClient):
     elif isinstance(client, OmadaWirelessClientDetails):
         print(f"SSID: {client.ssid}")
         print(f"Access Point: {client.ap_name} ({client.ap_mac})")
+    if isinstance(client, (OmadaWiredClientDetails, OmadaWirelessClientDetails)):
+        rate = client.rate_limit
+        if rate.enabled:
+            print(f"Rate limit: down {rate.down_limit} (unit {rate.down_unit}), up {rate.up_limit} (unit {rate.up_unit})")
+        else:
+            print("Rate limit: disabled")
 
 
 def list_of_strings(arg):
@@ -91,6 +117,15 @@ def arg_parser(subparsers: _SubParsersAction) -> None:
     fixed_ip_en_dis_grp.add_argument("-ip", "--fixed-ip", help="Reserve the client's IP address")
     fixed_ip_en_dis_grp.add_argument("-dyn", "--dynamic-ip", help="Remove the client's IP reservation", action="store_true")
     fixed_ip_grp.add_argument("-n", "--network", help="Network ID for reservation")
+
+    rate_grp = client_parser.add_argument_group("Rate Limit")
+    rate_master = rate_grp.add_mutually_exclusive_group()
+    rate_master.add_argument("--rate-enable", dest="rate_enable", action="store_true", default=None, help="Enable client rate limiting")
+    rate_master.add_argument("--rate-disable", dest="rate_enable", action="store_false", help="Disable client rate limiting")
+    rate_grp.add_argument("--down-limit", type=int, metavar="KBPS", help="Downstream limit in Kbps (enables limiting)")
+    rate_grp.add_argument("--up-limit", type=int, metavar="KBPS", help="Upstream limit in Kbps (enables limiting)")
+    rate_grp.add_argument("--down-unit", type=int, choices=[0, 1], metavar="0|1", help="Downstream unit flag (0=Kbps, 1=Mbps)")
+    rate_grp.add_argument("--up-unit", type=int, choices=[0, 1], metavar="0|1", help="Upstream unit flag (0=Kbps, 1=Mbps)")
 
     client_parser.add_argument("-d", "--dump", help="Output raw client information", action="store_true")
 

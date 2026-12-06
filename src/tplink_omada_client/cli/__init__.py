@@ -10,6 +10,7 @@ from tplink_omada_client.exceptions import LoginFailed
 from . import (
     command_access_point,
     command_access_points,
+    command_auth,
     command_block_client,
     command_certificate,
     command_client,
@@ -21,11 +22,19 @@ from . import (
     command_dhcp,
     command_firmware,
     command_gateway,
+    command_hotspot,
+    command_insights,
     command_known_clients,
+    command_lan_dhcp,
+    command_logs,
     command_poe,
     command_port_profiles,
+    command_profiles,
     command_reboot,
     command_reconnect_client,
+    command_routing,
+    command_security,
+    command_services,
     command_set_ap_radio,
     command_set_client_name,
     command_set_device_led,
@@ -35,10 +44,12 @@ from . import (
     command_target,
     command_targets,
     command_topology,
+    command_traffic,
     command_unblock_client,
     command_vlans,
     command_vpn,
     command_wan,
+    command_wlan,
 )
 from .config import ConfigError
 
@@ -57,6 +68,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     command_access_point.arg_parser(subparsers)
     command_access_points.arg_parser(subparsers)
+    command_auth.arg_parser(subparsers)
     command_block_client.arg_parser(subparsers)
     command_client.arg_parser(subparsers)
     command_clients.arg_parser(subparsers)
@@ -66,11 +78,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     command_dhcp.arg_parser(subparsers)
     command_firmware.arg_parser(subparsers)
     command_gateway.arg_parser(subparsers)
+    command_hotspot.arg_parser(subparsers)
+    command_insights.arg_parser(subparsers)
     command_known_clients.arg_parser(subparsers)
+    command_lan_dhcp.arg_parser(subparsers)
+    command_logs.arg_parser(subparsers)
     command_poe.arg_parser(subparsers)
     command_port_profiles.arg_parser(subparsers)
+    command_profiles.arg_parser(subparsers)
     command_reboot.arg_parser(subparsers)
     command_reconnect_client.arg_parser(subparsers)
+    command_routing.arg_parser(subparsers)
+    command_security.arg_parser(subparsers)
+    command_services.arg_parser(subparsers)
     command_certificate.arg_parser(subparsers)
     command_set_ap_radio.arg_parser(subparsers)
     command_set_client_name.arg_parser(subparsers)
@@ -81,11 +101,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     command_target.arg_parser(subparsers)
     command_targets.arg_parser(subparsers)
     command_topology.arg_parser(subparsers)
+    command_traffic.arg_parser(subparsers)
     command_unblock_client.arg_parser(subparsers)
     command_vpn.arg_parser(subparsers)
     command_wan.arg_parser(subparsers)
     command_controller_info.arg_parser(subparsers)
     command_vlans.arg_parser(subparsers)
+    command_wlan.arg_parser(subparsers)
 
     try:
         args = parser.parse_args(args=argv)

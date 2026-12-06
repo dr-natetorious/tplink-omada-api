@@ -88,6 +88,54 @@ class LanNetwork(OmadaApiData):
             return None
         return dhcp_settings.get("enable")
 
+    @property
+    def dhcp_range_start(self) -> str | None:
+        """First address of the DHCP pool, when reported."""
+        dhcp_settings = self._data.get("dhcpSettings")
+        if dhcp_settings is None:
+            return None
+        return dhcp_settings.get("ipaddrStart")
+
+    @property
+    def dhcp_range_end(self) -> str | None:
+        """Last address of the DHCP pool, when reported."""
+        dhcp_settings = self._data.get("dhcpSettings")
+        if dhcp_settings is None:
+            return None
+        return dhcp_settings.get("ipaddrEnd")
+
+    @property
+    def dhcp_dns_mode(self) -> str | None:
+        """DNS mode of the DHCP server ('auto' or 'manual'), when reported."""
+        dhcp_settings = self._data.get("dhcpSettings")
+        if dhcp_settings is None:
+            return None
+        return dhcp_settings.get("dhcpns")
+
+    @property
+    def dhcp_primary_dns(self) -> str | None:
+        """Primary DNS server handed out by DHCP, when reported."""
+        dhcp_settings = self._data.get("dhcpSettings")
+        if dhcp_settings is None:
+            return None
+        return dhcp_settings.get("priDns")
+
+    @property
+    def dhcp_secondary_dns(self) -> str | None:
+        """Secondary DNS server handed out by DHCP, when reported."""
+        dhcp_settings = self._data.get("dhcpSettings")
+        if dhcp_settings is None:
+            return None
+        return dhcp_settings.get("sndDns")
+
+    @property
+    def dhcp_lease_minutes(self) -> int | None:
+        """DHCP lease time in minutes, when reported."""
+        dhcp_settings = self._data.get("dhcpSettings")
+        if dhcp_settings is None:
+            return None
+        return dhcp_settings.get("leasetime")
+
 
 class LanProfile(OmadaApiData):
     """LAN port profile (VLAN profile for switch ports)."""
@@ -98,28 +146,168 @@ class LanProfile(OmadaApiData):
 class GatewayAcl(OmadaApiData):
     """Gateway ACL rule."""
 
-    # Properties defined during acl-listing implementation
+    @property
+    def id(self) -> str:
+        """Rule ID."""
+        return self._data["id"]
+
+    @property
+    def name(self) -> str | None:
+        """Rule name (the label shown in the UI)."""
+        return self._data.get("name")
+
+    @property
+    def index(self) -> int | None:
+        """Rule priority index."""
+        return self._data.get("index")
+
+    @property
+    def description(self) -> str | None:
+        """Rule description (rarely populated by the controller)."""
+        return self._data.get("description")
+
+    @property
+    def enabled(self) -> bool | None:
+        """Whether the rule is enabled."""
+        return self._data.get("status")
+
+    @property
+    def policy(self) -> int | None:
+        """Rule policy (0: allow, 1: deny)."""
+        return self._data.get("policy")
+
+    @property
+    def protocols(self) -> list:
+        """Matched protocols."""
+        return self._data.get("protocols", [])
 
 
 class SwitchAcl(OmadaApiData):
     """Switch ACL rule."""
 
-    # Properties defined during acl-listing implementation
+    @property
+    def id(self) -> str:
+        """Rule ID."""
+        return self._data["id"]
+
+    @property
+    def index(self) -> int | None:
+        """Rule priority index."""
+        return self._data.get("index")
+
+    @property
+    def description(self) -> str | None:
+        """Rule description."""
+        return self._data.get("description")
+
+    @property
+    def enabled(self) -> bool | None:
+        """Whether the rule is enabled."""
+        return self._data.get("status")
+
+    @property
+    def policy(self) -> int | None:
+        """Rule policy (0: allow, 1: deny)."""
+        return self._data.get("policy")
+
+    @property
+    def protocols(self) -> list:
+        """Matched protocols."""
+        return self._data.get("protocols", [])
 
 
 class EapAcl(OmadaApiData):
     """EAP (access point) ACL rule."""
 
-    # Properties defined during acl-listing implementation
+    @property
+    def id(self) -> str:
+        """Rule ID."""
+        return self._data["id"]
+
+    @property
+    def index(self) -> int | None:
+        """Rule priority index."""
+        return self._data.get("index")
+
+    @property
+    def description(self) -> str | None:
+        """Rule description."""
+        return self._data.get("description")
+
+    @property
+    def enabled(self) -> bool | None:
+        """Whether the rule is enabled."""
+        return self._data.get("status")
+
+    @property
+    def policy(self) -> int | None:
+        """Rule policy (0: allow, 1: deny)."""
+        return self._data.get("policy")
+
+    @property
+    def protocols(self) -> list:
+        """Matched protocols."""
+        return self._data.get("protocols", [])
 
 
 class GroupProfile(OmadaApiData):
     """Group profile (IP group, MAC group, IP-Port group, etc.)."""
 
-    # Properties defined during ip-groups implementation
+    @property
+    def id(self) -> str:
+        """Group ID."""
+        return self._data.get("groupId", self._data.get("id"))
+
+    @property
+    def name(self) -> str | None:
+        """Group name."""
+        return self._data.get("name")
+
+    @property
+    def type(self) -> int | None:
+        """Group type code."""
+        return self._data.get("type")
+
+    @property
+    def count(self) -> int | None:
+        """Number of entries in the group."""
+        return self._data.get("count")
 
 
 class IpMacBinding(OmadaApiData):
     """IP-MAC binding entry."""
 
-    # Properties defined during ip-mac-bindings implementation
+    @property
+    def id(self) -> str:
+        """Binding ID."""
+        return self._data["id"]
+
+    @property
+    def ip(self) -> str:
+        """Bound IP address."""
+        return self._data["ip"]
+
+    @property
+    def mac(self) -> str:
+        """Bound MAC address."""
+        return self._data["mac"]
+
+    @property
+    def enabled(self) -> bool | None:
+        """Whether the binding is enabled."""
+        return self._data.get("status")
+
+    @property
+    def description(self) -> str | None:
+        """Binding description."""
+        return self._data.get("description")
+
+    @property
+    def interface_type(self) -> int | None:
+        """Interface type the binding applies to."""
+        return self._data.get("interfaceType")
+
+    @property
+    def interface_id(self) -> str | None:
+        """Interface ID the binding applies to."""
+        return self._data.get("interfaceId")
